@@ -145,6 +145,8 @@ export default function App() {
 
   return (
     <div className="stage">
+      {/* Laptop only (see .board-link in board.css): the way into the Board. */}
+      <a className="board-link" href="#board">Open board</a>
       <div className="phone">
         <div className="pager" ref={pagerRef} onScroll={onPagerScroll}>
           <Welcome

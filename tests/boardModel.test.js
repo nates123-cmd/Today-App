@@ -1,0 +1,183 @@
+import { describe, it, expect } from 'vitest'
+import * as M from '../src/lib/boardModel.js'
+
+const at = (iso) => new Date(iso + 'T12:00:00')
+
+describe('time', () => {
+  it('formats 12-hour times', () => {
+    expect(M.fmtTime(540)).toBe('9:00 AM')
+    expect(M.fmtTime(12 * 60)).toBe('12:00 PM')
+    expect(M.fmtTime(13 * 60 + 15)).toBe('1:15 PM')
+    expect(M.fmtHour(14 * 60)).toBe('2 PM')
+  })
+  it('snaps a drop to 15 minutes and keeps the block inside the day', () => {
+    expect(M.startFromY(M.yOf(9 * 60 + 7), 30)).toBe(9 * 60)
+    expect(M.startFromY(-500, 30)).toBe(M.DAY_START)
+    expect(M.startFromY(99999, 60)).toBe(M.DAY_END - 60)
+  })
+  it('stretches from the bottom without moving the start', () => {
+    expect(M.resizeBottom(600, 30, 31)).toEqual({ start: 600, dur: 60 })
+    expect(M.resizeBottom(600, 30, -500)).toEqual({ start: 600, dur: M.MIN_BLOCK })
+    expect(M.resizeBottom(M.DAY_END - 60, 30, 600)).toEqual({ start: M.DAY_END - 60, dur: 60 })
+  })
+  it('stretches from the top without moving the end', () => {
+    expect(M.resizeTop(600, 60, -30)).toEqual({ start: 570, dur: 90 })
+    expect(M.resizeTop(600, 60, 500)).toEqual({ start: 645, dur: 15 })
+    expect(M.resizeTop(M.DAY_START + 15, 60, -600)).toEqual({ start: M.DAY_START, dur: 75 })
+  })
+  it('guesses a length', () => {
+    expect(M.defaultDuration(1, false)).toBe(30)
+    expect(M.defaultDuration(1, true)).toBe(45)
+    expect(M.defaultDuration(3, true)).toBe(90)
+    expect(M.defaultDuration(9, true)).toBe(120)
+  })
+  it('round-trips the decimal hour placed_blocks stores', () => {
+    expect(M.hourToMin(11.75)).toBe(705)
+    expect(M.minToHour(705)).toBe(11.75)
+  })
+  it('flags a meeting that overlaps an earlier one', () => {
+    const laps = M.markOverlaps([{ start: 600, dur: 60 }, { start: 630, dur: 30 }, { start: 660, dur: 30 }]).map((m) => m.lap)
+    expect(laps).toEqual([false, true, false])
+  })
+})
+
+describe('days', () => {
+  // 2026-12-01 is a Tuesday.
+  const tue = at('2026-12-01')
+  it('sorts due dates into the Reminders filters', () => {
+    expect(M.sectionOf('2026-11-28', tue)).toBe('today') // overdue folds into today
+    expect(M.sectionOf('2026-12-01', tue)).toBe('today')
+    expect(M.sectionOf('2026-12-02', tue)).toBe('tom')
+    expect(M.sectionOf('2026-12-05', tue)).toBe('week')
+    expect(M.sectionOf('2026-12-06', tue)).toBe('week') // Sunday closes the week
+    expect(M.sectionOf('2026-12-07', tue)).toBe('next')
+    expect(M.sectionOf('2026-12-13', tue)).toBe('next')
+    expect(M.sectionOf('2026-12-14', tue)).toBe(null)
+    expect(M.sectionOf(null, tue)).toBe(null)
+  })
+  it('has no "this week" left on a Sunday', () => {
+    const sun = at('2026-12-06')
+    expect(M.sectionOf('2026-12-07', sun)).toBe('tom')
+    expect(M.sectionOf('2026-12-08', sun)).toBe('next')
+  })
+  it('finds the dates to push to', () => {
+    expect(M.pushDates(tue)).toEqual({ today: '2026-12-01', tom: '2026-12-02', weekend: '2026-12-05', next: '2026-12-07' })
+    // On a Saturday the weekend is the NEXT one, and on a Monday next week is 7 days out.
+    expect(M.pushDates(at('2026-12-05')).weekend).toBe('2026-12-12')
+    expect(M.pushDates(at('2026-12-07')).next).toBe('2026-12-14')
+  })
+})
+
+describe('guesses', () => {
+  it('labels the kind of work', () => {
+    expect(M.guessKind('Laundry')).toBe('phys')
+    expect(M.guessKind('New app logo')).toBe('claude')
+    expect(M.guessKind('Gift for a friend')).toBe(null)
+  })
+  it('calls a reminder work when it shares a word with an Arrow project', () => {
+    const words = new Set(M.significantWords('Global Rollout Tracker'))
+    expect(M.guessDom('Action items - Rollout tracker', words)).toBe('work')
+    expect(M.guessDom('Gift for a friend', words)).toBe('life')
+    expect(M.guessDom('Arrow -', new Set())).toBe('work')
+  })
+  it('offers the Course+ project a reminder points at', () => {
+    const projects = [{ id: 1, name: 'Global Rollout Tracker' }, { id: 2, name: 'Partner Program' }, { id: 3, name: 'Desk Setup' }]
+    expect(M.relatedProjects('Action items - Rollout tracker', projects).map((p) => p.id)).toEqual([1])
+    expect(M.relatedProjects('Action items - Partner sync', projects).map((p) => p.id)).toEqual([2])
+    expect(M.relatedProjects('Gift for a friend', projects)).toEqual([])
+  })
+  it('names a group from what is in it', () => {
+    expect(M.groupName([{ proj: 'Partner Program', pillar: 'arrow' }, { proj: 'Partner Program', pillar: 'arrow' }])).toBe('Partner Program')
+    expect(M.groupName([{ kind: 'phys' }, { kind: 'phys' }])).toBe('Chores')
+    expect(M.groupName([{ pillar: 'arrow' }, { pillar: 'arrow', proj: 'X' }])).toBe('Arrow')
+    expect(M.groupName([{ pillar: 'arrow' }, { pillar: 'life' }])).toBe('New group')
+  })
+  it('writes a prompt that carries the context a short title lacks', () => {
+    const text = M.buildPrompt({
+      task: { title: 'New app logo', src: 'rem', due: '2026-12-01' },
+      start: 'Have Claude generate a few logo ideas.',
+      group: 'Claude work',
+      siblings: ['Set up watch dev mode'],
+    })
+    expect(text).toContain('"New app logo"')
+    expect(text).toContain('Apple Reminders, due 2026-12-01')
+    expect(text).toContain('"Claude work" with: Set up watch dev mode')
+    expect(text).toContain('First step I have in mind: Have Claude generate a few logo ideas.')
+  })
+})
+
+describe('layout', () => {
+  const D = '2026-12-01'
+  const pos = { x: 40, y: 50 }
+  const items = (l) => M.dayNodes(l, D).map((n) => n.items)
+
+  it('places a task, then stacks a second one onto it as a group', () => {
+    const l = M.placeNode(M.emptyLayout(), D, ['r:1'], pos)
+    expect(M.dayNodes(l, D)[0]).toMatchObject({ group: false, name: null, items: ['r:1'] })
+    const res = M.absorb(l, D, M.dayNodes(l, D)[0].id, ['c:2'], 'Arrow')
+    expect(res.becameGroup).toBe(true)
+    expect(M.dayNodes(res.layout, D)[0]).toMatchObject({ group: true, name: 'Arrow', items: ['r:1', 'c:2'] })
+  })
+  it('keeps a task in one place only', () => {
+    let l = M.placeNode(M.emptyLayout(), D, ['r:1', 'r:2'], pos, { name: 'A' })
+    l = M.placeNode(l, D, ['r:3'], { x: 400, y: 50 })
+    const target = M.dayNodes(l, D)[1].id
+    l = M.absorb(l, D, target, ['r:2'], 'B').layout
+    // r:2 left the first group, which fell back to a single task.
+    expect(items(l)).toEqual([['r:1'], ['r:3', 'r:2']])
+    expect(M.dayNodes(l, D)[0].group).toBe(false)
+  })
+  it('takes a task out of a group and ungroups', () => {
+    const l = M.placeNode(M.emptyLayout(), D, ['r:1', 'r:2', 'r:3'], pos, { name: 'A' })
+    const id = M.dayNodes(l, D)[0].id
+    const out = M.takeOut(l, D, id, 'r:2', 900)
+    expect(items(out)).toEqual([['r:1', 'r:3'], ['r:2']])
+    expect(items(M.ungroup(l, D, id, 900))).toEqual([['r:1'], ['r:2'], ['r:3']])
+  })
+  it('keeps days separate', () => {
+    let l = M.placeNode(M.emptyLayout(), D, ['r:1'], pos)
+    l = M.placeNode(l, '2026-12-02', ['r:2'], pos)
+    expect(items(l)).toEqual([['r:1']])
+    expect(M.dayNodes(l, '2026-12-02').map((n) => n.items)).toEqual([['r:2']])
+  })
+  it('finds a free spot that does not sit on another node', () => {
+    const l = M.placeNode(M.emptyLayout(), D, ['r:1'], { x: 30, y: 46 })
+    const spot = M.freeSpot(M.dayNodes(l, D), 900)
+    expect(spot).not.toEqual({ x: 30, y: 46 })
+    expect(Math.abs(spot.x - 30) >= M.NODE_W + 14 || Math.abs(spot.y - 46) >= M.NODE_H).toBe(true)
+  })
+  it('prunes tasks that are gone and days that are over', () => {
+    let l = M.placeNode(M.emptyLayout(), D, ['r:1', 'r:2'], pos, { name: 'A' })
+    l = M.placeNode(l, '2026-11-30', ['r:9'], pos)
+    l = { ...l, kinds: { 'r:1': 'deep', 'r:2': 'phys' } }
+    const pruned = M.pruneLayout(l, new Set(['r:1']), [D, '2026-12-02'])
+    expect(Object.keys(pruned.days)).toEqual([D])
+    expect(M.dayNodes(pruned, D)[0]).toMatchObject({ items: ['r:1'], group: false })
+    expect(pruned.kinds).toEqual({ 'r:1': 'deep' })
+  })
+  it('swaps a placeholder for the real reminder once Apple has made it', () => {
+    let l = { ...M.emptyLayout(), pending: [{ key: 'p:a', title: 'Call the dentist', due: D, at: 1 }], kinds: { 'p:a': 'deep' }, links: { item1: 'p:a' } }
+    l = M.placeNode(l, D, ['p:a'], pos)
+    const none = M.reconcilePending(l, [{ id: 'x', title: 'Something else', dueDate: D }])
+    expect(none).toBe(l)
+    const done = M.reconcilePending(l, [{ id: 'x', title: 'Call the dentist ', dueDate: D }])
+    expect(done.pending).toEqual([])
+    expect(items(done)).toEqual([['r:x']])
+    expect(done.kinds).toEqual({ 'r:x': 'deep' })
+    expect(done.links).toEqual({ item1: 'r:x' })
+  })
+  it('matches two placeholders with the same title to two different reminders', () => {
+    const l = { ...M.emptyLayout(), pending: [{ key: 'p:a', title: 'Chairs', due: D, at: 1 }, { key: 'p:b', title: 'Chairs', due: D, at: 2 }] }
+    const done = M.reconcilePending(M.placeNode(l, D, ['p:a', 'p:b'], pos), [{ id: 'x', title: 'Chairs', dueDate: D }, { id: 'y', title: 'Chairs', dueDate: D }])
+    expect(items(done)).toEqual([['r:x', 'r:y']])
+  })
+  it('gives up on a placeholder the Mac never created', () => {
+    const l = { ...M.emptyLayout(), pending: [{ key: 'p:old', title: 'A', due: D, at: 0 }, { key: 'p:new', title: 'B', due: D, at: 1000 * 3600 * 40 }] }
+    expect(M.dropStalePending(l, 1000 * 3600 * 41).pending.map((p) => p.key)).toEqual(['p:new'])
+  })
+  it('survives a broken or missing saved layout', () => {
+    expect(M.loadLayout({ getItem: () => '{not json' })).toEqual(M.emptyLayout())
+    expect(M.loadLayout({ getItem: () => null })).toEqual(M.emptyLayout())
+    expect(M.loadLayout(undefined)).toEqual(M.emptyLayout())
+  })
+})

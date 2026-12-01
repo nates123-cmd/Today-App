@@ -4,13 +4,14 @@ import './styles.css'
 import './surfaces.css'
 import './surfaces2.css'
 import './shell.css'
-import App from './App.jsx'
+import './board.css'
+import { Root } from './Root.jsx'
 import { AuthGate } from './auth/AuthGate.jsx'
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
     <AuthGate>
-      <App />
+      <Root />
     </AuthGate>
   </StrictMode>,
 )
