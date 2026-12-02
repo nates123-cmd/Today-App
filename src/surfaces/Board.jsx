@@ -1,0 +1,1132 @@
+// The Board: a laptop screen for laying out a day.
+//
+//   left    a menu of the two sources, Apple Reminders and Course+
+//   middle  open space. Drag tasks in and leave them anywhere; drop one on
+//           another to stack them into a group; click a stack to go inside.
+//   right   the day's calendar. Meetings are read-only; drop a task or a stack
+//           on it to block time, drag a block to move it, pull an edge to
+//           stretch it.
+//
+// Reached at #board. The phone ritual (App.jsx) is untouched. What lives where
+// is spelled out at the top of lib/boardModel.js: tasks and blocks are the
+// same rows the phone uses, and only the open-space layout is new, local state.
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { usePillars } from '../lib/usePillars.js'
+import { useBoardReminders, useBoardDay, setCourseTaskDone, createCourseTask } from '../lib/useBoardData.js'
+import { todayISO, tomorrowISO, isoDate, addDays, isPlanningTomorrow } from '../lib/day.js'
+import { daysFromToday } from '../lib/surfaceActions.js'
+import * as M from '../lib/boardModel.js'
+
+const SECTIONS = [
+  { id: 'today', label: 'Today' },
+  { id: 'tom', label: 'Tomorrow' },
+  { id: 'week', label: 'This week' },
+  { id: 'next', label: 'Next week' },
+]
+const FOLD_KEY = 'today.board.fold'
+const STATUS_RANK = { now: 0, next: 1, in_progress: 2, open: 3, icebox: 4, waiting: 5 }
+const LENGTHS = [30, 45, 60, 90, 120]
+
+function loadFold() {
+  try {
+    return { rem: false, cp: false, cal: false, ...JSON.parse(localStorage.getItem(FOLD_KEY) || '{}') }
+  } catch {
+    return { rem: false, cp: false, cal: false }
+  }
+}
+
+function Dot({ pillar }) {
+  return <span className={`bd-dot p-${pillar || 'life'}`} title={pillar === 'arrow' ? 'Work (Arrow)' : 'Life'} />
+}
+
+function Caret({ folded }) {
+  return <span className="bd-car">{folded ? '▸' : '▾'}</span>
+}
+
+// A one-line "type and press Enter" row. Keeps focus so several can be added
+// in a row.
+function AddLine({ placeholder, onAdd, sub }) {
+  const [value, setValue] = useState('')
+  return (
+    <form
+      className={`bd-addrow${sub ? ' sub' : ''}`}
+      autoComplete="off"
+      onSubmit={(e) => {
+        e.preventDefault()
+        const v = value.trim()
+        if (!v) return
+        setValue('')
+        onAdd(v)
+      }}
+    >
+      <span className="bd-plusmark">+</span>
+      <input type="text" value={value} placeholder={placeholder} aria-label={placeholder} onChange={(e) => setValue(e.target.value)} />
+    </form>
+  )
+}
+
+// One task as it appears inside a group or a block.
+function ItemRow({ title, done, pillar, source, kind, start, canAct, onTick, onKind, onStart, onCopy, onTakeOut }) {
+  return (
+    <div className={`bd-item${done ? ' done' : ''}`}>
+      <button type="button" className="bd-check" aria-pressed={done} aria-label={`Done: ${title}`} onClick={onTick} />
+      <div className="bd-ib">
+        <div className="bd-itop">
+          <Dot pillar={pillar} />
+          <span className="bd-ittl">{title}</span>
+          <span className="bd-src">{source}</span>
+        </div>
+        {!done && canAct && (
+          <>
+            {kind === 'claude' && (
+              <div className="bd-start">
+                <span className="bd-lbl">Start</span>
+                <textarea rows={2} value={start} aria-label={`First step for ${title}`} onChange={(e) => onStart(e.target.value)} />
+                <div className="bd-irow">
+                  <button type="button" className="bd-btn" onClick={onCopy}>Copy prompt</button>
+                </div>
+              </div>
+            )}
+            <div className="bd-irow">
+              <button type="button" className={`bd-mode ${kind || 'none'}`} title="Click to change the kind of work" onClick={onKind}>
+                {M.KIND_LABEL[kind] || '+ kind'}
+              </button>
+              {onTakeOut && <button type="button" className="bd-textbtn" onClick={onTakeOut}>Take out</button>}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
+export default function Board() {
+  // Re-read on a timer (below), not frozen at mount: the Board gets left open
+  // overnight after planning tomorrow, and a frozen date would have the header,
+  // the calendar and every due date it writes a day behind in the morning.
+  const [today, setToday] = useState(() => todayISO())
+  const [tomorrow, setTomorrow] = useState(() => tomorrowISO())
+  const [dayKey, setDayKey] = useState(() => (isPlanningTomorrow() ? 'tom' : 'today'))
+  const date = dayKey === 'today' ? today : tomorrow
+
+  const rem = useBoardReminders()
+  const course = usePillars()
+  const dayToday = useBoardDay(today)
+  const dayTom = useBoardDay(tomorrow)
+  const day = dayKey === 'today' ? dayToday : dayTom
+
+  const [layout, setLayout] = useState(() => M.dropStalePending(M.loadLayout(localStorage)))
+  const [remFilter, setRemFilter] = useState(dayKey)
+  const [fold, setFold] = useState(loadFold)
+  const [expanded, setExpanded] = useState(() => new Set())
+  const [open, setOpen] = useState(null) // { type: 'node' | 'block', id }
+  const [focusName, setFocusName] = useState(false)
+  const [toast, setToast] = useState(null)
+  const [cpDone, setCpDone] = useState(() => new Map()) // Course+ tasks ticked this session
+  const [entry, setEntry] = useState('')
+  const [entryDom, setEntryDom] = useState(null)
+  const [spot, setSpot] = useState(null) // { x, y } for a task typed straight into the open space
+  const [nowMin, setNowMin] = useState(() => new Date().getHours() * 60 + new Date().getMinutes())
+
+  const tableRef = useRef(null)
+  const gridRef = useRef(null)
+  const suppressClick = useRef(false)
+  const toastTimer = useRef(null)
+
+  useEffect(() => M.saveLayout(localStorage, layout), [layout])
+  useEffect(() => {
+    try { localStorage.setItem(FOLD_KEY, JSON.stringify(fold)) } catch { /* private window */ }
+  }, [fold])
+  useEffect(() => {
+    const tick = () => {
+      setNowMin(new Date().getHours() * 60 + new Date().getMinutes())
+      setToday(todayISO())
+      setTomorrow(tomorrowISO())
+    }
+    const t = setInterval(tick, 60 * 1000)
+    document.addEventListener('visibilitychange', tick)
+    return () => {
+      clearInterval(t)
+      document.removeEventListener('visibilitychange', tick)
+    }
+  }, [])
+
+  const say = useCallback((msg) => {
+    setToast(msg)
+    clearTimeout(toastTimer.current)
+    toastTimer.current = setTimeout(() => setToast(null), 3600)
+  }, [])
+
+  // ─────────── Course+ projects ───────────
+
+  const projects = useMemo(() => {
+    const out = []
+    for (const pl of course.pillars) {
+      for (const p of pl.projects ?? []) {
+        const tasks = [...(p.tasks ?? [])].sort(
+          (a, b) => (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9) || (a.sort ?? 0) - (b.sort ?? 0)
+        )
+        out.push({ id: p.id, name: p.name, pillar: pl.id === 'arrow' ? 'arrow' : pl.id, tasks })
+      }
+    }
+    return out
+  }, [course.pillars])
+
+  const workWords = useMemo(() => {
+    const words = new Set()
+    for (const p of projects) if (p.pillar === 'arrow') for (const w of M.significantWords(p.name)) words.add(w)
+    return words
+  }, [projects])
+
+  // ─────────── every task, from every source, by key ───────────
+
+  const tasks = useMemo(() => {
+    const m = new Map()
+    const now = new Date()
+    const kindOf = (key, title) => {
+      const stored = layout.kinds[key]
+      if (stored !== undefined) return stored === 'none' ? null : stored
+      return M.guessKind(title)
+    }
+    const pillarOf = (key, title) => ((layout.doms[key] ?? M.guessDom(title, workWords)) === 'work' ? 'arrow' : 'life')
+    for (const r of rem.rows) {
+      const key = r.key
+      m.set(key, {
+        key, src: 'rem', title: r.title, due: r.dueDate, section: M.sectionOf(r.dueDate, now), late: -(daysFromToday(r.dueDate, now) ?? 0),
+        done: r.completed, row: r, pillar: pillarOf(key, r.title), kind: kindOf(key, r.title),
+      })
+    }
+    for (const p of layout.pending) {
+      m.set(p.key, {
+        key: p.key, src: 'pending', title: p.title, due: p.due, section: M.sectionOf(p.due, now), late: 0,
+        done: false, pillar: pillarOf(p.key, p.title), kind: kindOf(p.key, p.title),
+      })
+    }
+    for (const p of projects) {
+      for (const t of p.tasks) {
+        const key = `c:${t.id}`
+        m.set(key, { key, src: 'cp', id: t.id, title: t.label, proj: p.name, projId: p.id, status: t.status, done: false, pillar: p.pillar, kind: kindOf(key, t.label) })
+      }
+    }
+    for (const [key, t] of cpDone) if (!m.has(key)) m.set(key, { ...t, done: true })
+    return m
+  }, [rem.rows, layout.pending, layout.kinds, layout.doms, projects, cpDone, workWords])
+
+  // Forget layout for tasks that are gone, and swap placeholder reminders for
+  // the real ones once Apple has created them. Guarded on a finished, clean
+  // load: pruning against a list that is still loading would wipe the board.
+  const loaded = !rem.loading && !course.loading && !rem.error && !course.error
+  useEffect(() => {
+    if (!loaded) return
+    setLayout((prev) => {
+      const swapped = M.reconcilePending(prev, rem.rows)
+      const valid = new Set([...tasks.keys(), ...swapped.pending.map((p) => p.key), ...rem.rows.map((r) => r.key)])
+      const next = M.pruneLayout(swapped, valid, [today, tomorrow])
+      return JSON.stringify(next) === JSON.stringify(prev) ? prev : next
+    })
+  }, [loaded, rem.rows, tasks, today, tomorrow])
+
+  const itemKey = useCallback(
+    (item) => {
+      const key = item.cpTaskId ? `c:${item.cpTaskId}` : layout.links[item.id]
+      return key && tasks.has(key) ? key : null
+    },
+    [layout.links, tasks]
+  )
+
+  // Where each task currently sits, so the menu can say so and a task is never
+  // offered twice.
+  const todayItems = dayToday.items
+  const tomItems = dayTom.items
+  const where = useMemo(() => {
+    const m = new Map()
+    for (const [k, d] of [['today', today], ['tom', tomorrow]]) {
+      for (const n of M.dayNodes(layout, d)) for (const key of n.items) m.set(key, { day: k, type: 'node', id: n.id })
+    }
+    for (const [k, list] of [['today', todayItems], ['tom', tomItems]]) {
+      for (const it of list) {
+        const key = itemKey(it)
+        if (key) m.set(key, { day: k, type: 'block', id: it.blockId })
+      }
+    }
+    return m
+  }, [layout, today, tomorrow, todayItems, tomItems, itemKey])
+
+  const nodes = M.dayNodes(layout, date)
+  const tableWidth = () => tableRef.current?.clientWidth || 700
+
+  // ─────────── actions ───────────
+
+  // Dragging a reminder onto a day is a decision about when to do it, so its
+  // due date follows. An overdue reminder laid out for today is left alone:
+  // it is already on today's list and its original date is information.
+  const reschedule = (keys, dKey) => {
+    const target = dKey === 'today' ? today : tomorrow
+    for (const key of keys) {
+      const t = tasks.get(key)
+      if (t?.src !== 'rem') continue
+      if (dKey === 'today' ? t.due > today : t.due !== tomorrow) rem.setDue(t.row, target)
+    }
+  }
+
+  const usable = (keys) => keys.filter((k) => tasks.has(k) && !tasks.get(k).done)
+  const taskList = (keys) => keys.map((k) => tasks.get(k)).filter(Boolean)
+
+  const place = (keys, pos, opts = {}) => {
+    const ks = usable(keys).filter((k) => where.get(k)?.type !== 'block')
+    if (!ks.length) return say('Already on the board.')
+    reschedule(ks, dayKey)
+    setLayout((prev) =>
+      M.placeNode(prev, date, ks, pos ?? M.freeSpot(M.dayNodes(prev, date), tableWidth()), {
+        group: opts.group,
+        name: opts.name ?? M.groupName(taskList(ks)),
+      })
+    )
+  }
+
+  const absorbInto = (targetId, keys) => {
+    const ks = usable(keys)
+    if (!ks.length) return
+    reschedule(ks, dayKey)
+    const target = nodes.find((n) => n.id === targetId)
+    const res = M.absorb(layout, date, targetId, ks, M.groupName(taskList([...(target?.items ?? []), ...ks])))
+    setLayout(res.layout)
+    if (res.becameGroup) {
+      setOpen({ type: 'node', id: targetId })
+      setFocusName(true)
+      say('Stacked into a group. Type a name, or leave it.')
+    }
+  }
+
+  const offBoard = (keys) => {
+    setLayout((prev) => M.removeKeys(M.removeKeys(prev, today, keys), tomorrow, keys))
+    setOpen(null)
+  }
+
+  const push = (keys, whenId) => {
+    const dates = M.pushDates()
+    const target = dates[whenId]
+    const label = { today: 'today', tom: 'tomorrow', weekend: 'the weekend', next: 'next week' }[whenId]
+    let moved = 0
+    let waiting = 0
+    for (const key of keys) {
+      const t = tasks.get(key)
+      if (t?.src === 'rem') { rem.setDue(t.row, target); moved++ }
+      else if (t?.src === 'pending') waiting++
+    }
+    offBoard(keys.filter((k) => tasks.get(k)?.src !== 'pending'))
+    if (waiting && !moved) return say('That reminder is still syncing to Apple. Try again in a few minutes.')
+    const rest = keys.length - moved - waiting
+    say(`${moved} ${moved === 1 ? 'reminder' : 'reminders'} now due ${label}. Your phone updates within about five minutes.${rest ? ` ${rest} Course+ went back to the menu.` : ''}`)
+  }
+
+  const entriesFor = (ks) => taskList(ks).map((t) => ({ label: t.title, cpTaskId: t.src === 'cp' ? t.id : null }))
+
+  // block_items has no column for "this item is that reminder", so the Board
+  // remembers it locally. It is what lets a tick inside a block complete the
+  // reminder in Apple.
+  const linkItems = (ks, items) => {
+    const pairs = taskList(ks).map((t, i) => [items[i]?.id, t]).filter(([id, t]) => id && t.src !== 'cp')
+    if (!pairs.length) return
+    setLayout((prev) => ({ ...prev, links: { ...prev.links, ...Object.fromEntries(pairs.map(([id, t]) => [id, t.key])) } }))
+  }
+
+  const toCalendar = async (keys, y, opts = {}) => {
+    const ks = usable(keys)
+    if (!ks.length) return
+    const ts = taskList(ks)
+    const isGroup = !!opts.group || ks.length > 1
+    const dur = M.defaultDuration(ks.length, isGroup)
+    const start = M.startFromY(y, dur)
+    const res = await day.createBlock({
+      title: isGroup ? opts.name || M.groupName(ts) : ts[0].title,
+      pillar: M.blockPillar(ts),
+      start,
+      dur,
+      entries: entriesFor(ks),
+    })
+    if (!res) return say('Could not save the block. Nothing was changed.')
+    linkItems(ks, res.items)
+    reschedule(ks, dayKey)
+    offBoard(ks)
+    say(`Blocked ${M.fmtTime(start)} to ${M.fmtTime(start + dur)}.`)
+  }
+
+  const intoBlock = async (blockId, keys) => {
+    const ks = usable(keys)
+    if (!ks.length) return
+    const added = await day.addItems(blockId, entriesFor(ks))
+    if (!added.length) return say('Could not add to the block. Nothing was changed.')
+    linkItems(ks, added)
+    reschedule(ks, dayKey)
+    offBoard(ks)
+    setOpen({ type: 'block', id: blockId })
+  }
+
+  // Take a block's tasks back off the calendar. Only tasks that came from
+  // Reminders or Course+ can return; steps typed into the block stay in it.
+  const unblock = async (blockId, mode, arg) => {
+    const items = day.itemsByBlock.get(blockId) ?? []
+    const back = items.filter((it) => !it.done && itemKey(it))
+    if (!back.length) return say('Nothing in this block came from Reminders or Course+, so it stays on the calendar.')
+    const keys = back.map(itemKey)
+    const block = day.blocks.find((b) => b.id === blockId)
+    if (back.length === items.length) await day.deleteBlock(blockId)
+    else await day.removeItems(back.map((it) => it.id))
+    setLayout((prev) => {
+      const links = { ...prev.links }
+      for (const it of back) delete links[it.id]
+      const next = { ...prev, links }
+      if (mode !== 'node') return next
+      return M.placeNode(next, date, keys, arg ?? M.freeSpot(M.dayNodes(next, date), tableWidth()), { group: keys.length > 1, name: block?.title })
+    })
+    setOpen(null)
+    if (mode === 'push') push(keys, arg)
+    else say(mode === 'node' ? 'Back in the open space.' : 'Back in the menu.')
+  }
+
+  const tickTask = async (key) => {
+    const t = tasks.get(key)
+    if (!t) return
+    if (t.src === 'pending') return say('That reminder is still syncing to Apple. Try again in a few minutes.')
+    // A task sitting in a calendar block is ticked through its block item, so
+    // the block's checklist (here and on the phone) agrees with the source.
+    const w = where.get(key)
+    if (w?.type === 'block') {
+      const d = w.day === 'today' ? dayToday : dayTom
+      const item = d.items.find((it) => itemKey(it) === key && it.done === t.done)
+      if (item) return tickItem(item, d)
+    }
+    if (t.src === 'rem') {
+      rem.setCompleted(t.row, !t.done)
+      say(t.done ? 'Reopened in Reminders.' : 'Done. Reminders on your phone updates within about five minutes.')
+      return
+    }
+    const next = !t.done
+    setCpDone((prev) => {
+      const m = new Map(prev)
+      if (next) m.set(key, t)
+      else m.delete(key)
+      return m
+    })
+    // Undoing a tick puts the task back in the lane it came from. The generic
+    // "not done" patch would drop a Now task into the Icebox.
+    let ok = true
+    if (next) ok = await setCourseTaskDone(t.id, true)
+    else await course.updateTaskStatus(t.id, t.status)
+    await course.refresh()
+    say(ok ? (next ? 'Done in Course+.' : 'Reopened in Course+.') : 'Course+ did not accept that. Check your connection.')
+  }
+
+  const tickItem = async (item, d = day) => {
+    const next = await d.toggleItem(item)
+    const key = itemKey(item)
+    const t = key && tasks.get(key)
+    if (t?.src === 'rem') rem.setCompleted(t.row, next)
+    if (t?.src === 'cp') {
+      setCpDone((prev) => {
+        const m = new Map(prev)
+        if (next) m.set(key, t)
+        else m.delete(key)
+        return m
+      })
+      course.refresh()
+    }
+  }
+
+  const addReminder = (title, due, pos, dom) => {
+    const key = `p:${M.newId()}`
+    rem.create(title, due)
+    setLayout((prev) => {
+      let next = { ...prev, pending: [...prev.pending, { key, title, due, at: Date.now() }] }
+      if (dom) next = { ...next, doms: { ...next.doms, [key]: dom } }
+      if (pos === undefined) return next
+      return M.placeNode(next, date, [key], pos ?? M.freeSpot(M.dayNodes(next, date), tableWidth()))
+    })
+    say(`Added to Reminders, due ${M.shortDate(due)}. It reaches your phone within about five minutes.`)
+  }
+
+  const addCourseTask = async (project, title) => {
+    const id = await createCourseTask(project.id, title)
+    if (!id) return say('Course+ did not accept that. Check your connection.')
+    await course.refresh()
+    say(`Added to ${project.name} in Course+.`)
+  }
+
+  const cycleKind = (key) => {
+    const cur = tasks.get(key)?.kind ?? null
+    const order = [null, ...M.KINDS]
+    const next = order[(order.indexOf(cur) + 1) % order.length]
+    setLayout((prev) => ({ ...prev, kinds: { ...prev.kinds, [key]: next ?? 'none' } }))
+  }
+
+  const setStart = (key, text) => setLayout((prev) => ({ ...prev, starts: { ...prev.starts, [key]: text } }))
+  const startOf = (key) => layout.starts[key] ?? M.defaultStart(tasks.get(key)?.title ?? '')
+
+  const copyPrompt = async (key, group, siblingKeys) => {
+    const t = tasks.get(key)
+    if (!t) return
+    const projectTasks = t.src === 'cp'
+      ? (projects.find((p) => p.id === t.projId)?.tasks ?? []).filter((x) => x.id !== t.id).slice(0, 6).map((x) => x.label)
+      : []
+    const text = M.buildPrompt({
+      task: t,
+      start: startOf(key),
+      group,
+      siblings: taskList(siblingKeys.filter((k) => k !== key)).map((s) => s.title),
+      projectTasks,
+    })
+    try {
+      await navigator.clipboard.writeText(text)
+      say('Prompt copied.')
+    } catch {
+      say('The browser blocked the copy. Select the Start text instead.')
+    }
+  }
+
+  // ─────────── drag, drop and stretch ───────────
+  //
+  // Pointer events on the document rather than HTML5 drag-and-drop: free
+  // placement needs the exact drop point and a ghost that tracks the cursor.
+  // The handlers read the latest props through `live` so the listeners are
+  // attached once.
+
+  const shownTasks = (p) => {
+    const focus = p.tasks.filter((t) => t.status === 'now' || t.status === 'next')
+    if (expanded.has(p.id)) return p.tasks
+    return focus.length ? focus : p.tasks.slice(0, 3)
+  }
+
+  const live = useRef({})
+  // No dependency list: refreshed after every render, so a drop always acts on
+  // the data that is on screen.
+  useEffect(() => {
+    live.current = { nodes, day, projects, where, tasks, place, absorbInto, offBoard, push, toCalendar, intoBlock, unblock, shownTasks, setLayout, date, tableWidth }
+  })
+
+  useEffect(() => {
+    let drag = null
+    let ghost = null
+    let rz = null
+    const wide = () => !window.matchMedia('(max-width: 820px)').matches
+    const clearOver = () => {
+      document.querySelectorAll('.bd-over').forEach((n) => n.classList.remove('bd-over'))
+      document.querySelectorAll('.bd-dropline').forEach((n) => n.remove())
+    }
+    const dropline = (min, text) => {
+      const grid = gridRef.current
+      if (!grid) return
+      const el = document.createElement('div')
+      el.className = 'bd-dropline'
+      el.style.top = `${M.yOf(min)}px`
+      el.textContent = text
+      grid.appendChild(el)
+    }
+    const targetAt = (x, y) => {
+      const el = document.elementFromPoint(x, y)
+      if (!el?.closest) return null
+      const node = el.closest('[data-node]')
+      if (node && !(drag.kind === 'node' && node.dataset.node === drag.id)) return { kind: 'node', el: node, id: node.dataset.node }
+      const blk = el.closest('[data-blk]')
+      if (blk && !(drag.kind === 'blk' && blk.dataset.blk === drag.id)) return { kind: 'blk', el: blk, id: blk.dataset.blk }
+      const grid = el.closest('.bd-grid')
+      if (grid) return { kind: 'grid', el: grid }
+      const when = el.closest('[data-when]')
+      if (when) return { kind: 'when', el: when, id: when.dataset.when }
+      const menu = el.closest('.bd-menu')
+      if (menu) return { kind: 'menu', el: menu }
+      const table = el.closest('.bd-table')
+      if (table) return { kind: 'table', el: table }
+      return null
+    }
+    const gridY = (e, oy) => e.clientY - oy - gridRef.current.getBoundingClientRect().top
+
+    const down = (e) => {
+      if (e.button !== 0 || !wide()) return
+      if (e.target.closest('button, input, textarea, a')) return
+      const handle = e.target.closest('[data-rz]')
+      if (handle) {
+        const b = live.current.day.blocks.find((x) => x.id === handle.dataset.id)
+        if (!b) return
+        rz = { id: b.id, edge: handle.dataset.rz, sy: e.clientY, start: b.start, dur: b.dur, next: null, el: handle.parentNode }
+        document.body.classList.add('bd-resizing')
+        e.preventDefault()
+        return
+      }
+      const el = e.target.closest('[data-drag]')
+      if (!el) return
+      const r = el.getBoundingClientRect()
+      drag = { el, kind: el.dataset.drag, id: el.dataset.id, sx: e.clientX, sy: e.clientY, ox: e.clientX - r.left, oy: e.clientY - r.top, w: r.width, active: false }
+    }
+
+    const move = (e) => {
+      if (rz) {
+        e.preventDefault()
+        const delta = ((e.clientY - rz.sy) / M.HOUR_PX) * 60
+        const next = rz.edge === 'bot' ? M.resizeBottom(rz.start, rz.dur, delta) : M.resizeTop(rz.start, rz.dur, delta)
+        rz.next = next
+        rz.el.style.top = `${M.yOf(next.start)}px`
+        rz.el.style.height = `${M.yOf(next.start + next.dur) - M.yOf(next.start) - 2}px`
+        clearOver()
+        const edge = rz.edge === 'bot' ? next.start + next.dur : next.start
+        dropline(edge, `${M.fmtTime(edge)}, ${next.dur} min`)
+        return
+      }
+      if (!drag) return
+      if (!drag.active) {
+        if (Math.abs(e.clientX - drag.sx) + Math.abs(e.clientY - drag.sy) < 6) return
+        drag.active = true
+        ghost = drag.el.cloneNode(true)
+        ghost.classList.add('bd-ghost')
+        ghost.classList.remove('open')
+        ghost.style.width = `${drag.w}px`
+        ghost.style.height = drag.kind === 'blk' ? `${drag.el.getBoundingClientRect().height}px` : ''
+        document.querySelector('.board')?.appendChild(ghost)
+        drag.el.classList.add('bd-lifting')
+        document.body.classList.add('bd-dragging')
+      }
+      e.preventDefault()
+      ghost.style.left = `${e.clientX - drag.ox}px`
+      ghost.style.top = `${e.clientY - drag.oy}px`
+      const t = targetAt(e.clientX, e.clientY)
+      clearOver()
+      if (!t) return
+      if (!(t.kind === 'menu' && (drag.kind === 'mtask' || drag.kind === 'mproj'))) t.el.classList.add('bd-over')
+      if (t.kind === 'grid' || (t.kind === 'blk' && drag.kind === 'blk')) {
+        const b = drag.kind === 'blk' ? live.current.day.blocks.find((x) => x.id === drag.id) : null
+        const start = M.startFromY(gridY(e, drag.oy), b ? b.dur : 30)
+        dropline(start, M.fmtTime(start))
+      }
+    }
+
+    const up = (e, cancelled) => {
+      if (rz) {
+        const r = rz
+        rz = null
+        document.body.classList.remove('bd-resizing')
+        clearOver()
+        if (r.next && (r.next.start !== r.start || r.next.dur !== r.dur)) {
+          suppressClick.current = true
+          setTimeout(() => { suppressClick.current = false }, 60)
+          live.current.day.updateBlock(r.id, r.next)
+        }
+        return
+      }
+      if (!drag) return
+      const d = drag
+      if (!d.active) { drag = null; return }
+      const t = cancelled ? null : targetAt(e.clientX, e.clientY)
+      drag = null
+      suppressClick.current = true
+      setTimeout(() => { suppressClick.current = false }, 60)
+      ghost?.remove()
+      ghost = null
+      d.el.classList.remove('bd-lifting')
+      document.body.classList.remove('bd-dragging')
+      clearOver()
+      if (!t) return
+      const L = live.current
+      const tablePos = () => {
+        const r = tableRef.current.getBoundingClientRect()
+        return M.clampPos(e.clientX - r.left - d.ox, e.clientY - r.top - d.oy, L.tableWidth())
+      }
+
+      if (d.kind === 'blk') {
+        const b = L.day.blocks.find((x) => x.id === d.id)
+        if (!b) return
+        if (t.kind === 'grid' || t.kind === 'blk') L.day.updateBlock(b.id, { start: M.startFromY(gridY(e, d.oy), b.dur) })
+        else if (t.kind === 'table' || t.kind === 'node') L.unblock(b.id, 'node', tablePos())
+        else if (t.kind === 'when') L.unblock(b.id, 'push', t.id)
+        else if (t.kind === 'menu') L.unblock(b.id, 'none')
+        return
+      }
+
+      const srcNode = d.kind === 'node' ? L.nodes.find((n) => n.id === d.id) : null
+      const proj = d.kind === 'mproj' ? L.projects.find((p) => p.id === d.id) : null
+      const keys = srcNode
+        ? srcNode.items
+        : proj
+          ? L.shownTasks(proj).map((x) => `c:${x.id}`).filter((k) => !L.where.has(k))
+          : [d.id]
+      const opts = srcNode ? { group: srcNode.group, name: srcNode.name } : proj ? { group: true, name: proj.name } : {}
+
+      if (t.kind === 'node') L.absorbInto(t.id, keys)
+      else if (t.kind === 'blk') L.intoBlock(t.id, keys)
+      else if (t.kind === 'grid') L.toCalendar(keys, gridY(e, d.oy), opts)
+      else if (t.kind === 'when') L.push(keys, t.id)
+      else if (t.kind === 'menu') { if (srcNode) L.offBoard(keys) }
+      else if (srcNode) L.setLayout((prev) => M.moveNode(prev, L.date, srcNode.id, tablePos()))
+      else L.place(keys, tablePos(), opts)
+    }
+
+    const onUp = (e) => up(e, false)
+    const onCancel = (e) => up(e, true)
+    const noNative = (e) => { if (e.target.closest?.('[data-drag]')) e.preventDefault() }
+    document.addEventListener('pointerdown', down)
+    document.addEventListener('pointermove', move)
+    document.addEventListener('pointerup', onUp)
+    document.addEventListener('pointercancel', onCancel)
+    document.addEventListener('dragstart', noNative)
+    return () => {
+      document.removeEventListener('pointerdown', down)
+      document.removeEventListener('pointermove', move)
+      document.removeEventListener('pointerup', onUp)
+      document.removeEventListener('pointercancel', onCancel)
+      document.removeEventListener('dragstart', noNative)
+      document.body.classList.remove('bd-dragging', 'bd-resizing')
+    }
+  }, [])
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return
+      if (e.target.matches?.('input, textarea')) e.target.blur()
+      else setOpen(null)
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [])
+
+  const clicked = (fn) => (e) => {
+    if (suppressClick.current) return
+    fn(e)
+  }
+
+  // ─────────── derived view data ───────────
+
+  const dates = M.pushDates()
+  const pushTargets = [
+    { id: 'today', label: 'Today', date: dates.today },
+    { id: 'tom', label: 'Tomorrow', date: dates.tom },
+    { id: 'weekend', label: 'Weekend', date: dates.weekend },
+    { id: 'next', label: 'Next week', date: dates.next },
+  ].filter((p) => p.id !== dayKey && !(p.id === 'weekend' && p.date === dates.tom && dayKey === 'tom'))
+
+  const reminders = [...tasks.values()].filter((t) => t.src === 'rem' || t.src === 'pending')
+  const inSection = (id) => reminders.filter((t) => t.section === id)
+  const sectionDue = {
+    today,
+    tom: tomorrow,
+    week: M.sectionOf(isoDate(addDays(2))) === 'week' ? isoDate(addDays(2)) : null,
+    next: dates.next,
+  }
+  const shownReminders = inSection(remFilter).sort((a, b) => (a.due || '').localeCompare(b.due || '') || a.title.localeCompare(b.title))
+
+  const dayLabel = dayKey === 'today' ? 'today' : 'tomorrow'
+  const planned = nodes.reduce((n, x) => n + x.items.length, 0) + day.items.length
+  const curDom = entryDom ?? M.guessDom(entry, workWords)
+
+  const openNode = open?.type === 'node' ? nodes.find((n) => n.id === open.id) : null
+  const openBlock = open?.type === 'block' ? day.blocks.find((b) => b.id === open.id) : null
+  const meetings = M.markOverlaps(day.meetings.filter((m) => m.start + m.dur > M.DAY_START && m.start < M.DAY_END))
+  const gridHeight = M.yOf(M.DAY_END)
+  const tableHeight = Math.max(660, nodes.reduce((m, n) => Math.max(m, n.y), 0) + M.NODE_H + 150)
+
+  const whereTag = (key) => {
+    const w = where.get(key)
+    if (!w) return null
+    const there = w.day === dayKey ? '' : w.day === 'today' ? "today's " : "tomorrow's "
+    return w.type === 'block' ? `on ${there}calendar` : there ? `on ${there}board` : 'on board'
+  }
+
+  const menuRow = (t, sub) => {
+    const tag = whereTag(t.key)
+    const free = !t.done && !tag
+    return (
+      <div key={t.key} className={`bd-mrow${sub ? ' sub' : ''}${tag ? ' on' : ''}${t.done ? ' done' : ''}`} {...(free ? { 'data-drag': 'mtask', 'data-id': t.key } : {})}>
+        <button type="button" className="bd-check" aria-pressed={t.done} aria-label={`Done: ${t.title}`} onClick={() => tickTask(t.key)} />
+        <Dot pillar={t.pillar} />
+        <span className="bd-mt">{t.title}</span>
+        {!t.done && t.late > 0 && <span className="bd-src">{t.late === 1 ? '1 day late' : `${t.late} days late`}</span>}
+        {!t.done && t.src === 'pending' && <span className="bd-src">syncing</span>}
+        {!t.done && t.src === 'cp' && (t.status === 'now' || t.status === 'next') && !tag && <span className="bd-tag">{t.status}</span>}
+        {t.done
+          ? <span className="bd-src">{t.src === 'cp' ? 'done in Course+' : 'ticked in Reminders'}</span>
+          : tag
+            ? <span className="bd-src">{tag}</span>
+            : <button type="button" className="bd-plus" title="Put on the board" aria-label={`Put on the board: ${t.title}`} onClick={() => place([t.key])}>+</button>}
+      </div>
+    )
+  }
+
+  const itemProps = (key, group, siblingKeys) => {
+    const t = tasks.get(key)
+    return {
+      pillar: t.pillar,
+      source: t.src === 'cp' ? `Course+, ${t.proj}` : t.src === 'pending' ? 'Reminders, syncing' : 'Reminders',
+      kind: t.kind,
+      start: startOf(key),
+      canAct: true,
+      onKind: () => cycleKind(key),
+      onStart: (text) => setStart(key, text),
+      onCopy: () => copyPrompt(key, group, siblingKeys),
+    }
+  }
+
+  // Projects a reminder in the open group may be a pointer to.
+  const related = openNode
+    ? [...new Map(
+        taskList(openNode.items)
+          .filter((t) => t.src !== 'cp')
+          .flatMap((t) => M.relatedProjects(t.title, projects))
+          .map((p) => [p.id, p])
+      ).values()]
+        .map((p) => ({ p, free: shownTasks(p).filter((x) => !where.has(`c:${x.id}`)).slice(0, 5) }))
+        .filter((x) => x.free.length)
+    : []
+
+  const loadError = rem.error || course.error || day.error
+
+  return (
+    <div className="board">
+      <div className="bd-wrap">
+        <header className="bd-head">
+          <h1>{M.longDate(date)}</h1>
+          <div className="bd-days" role="group" aria-label="Day being planned">
+            {[['today', 'Today'], ['tom', 'Tomorrow']].map(([id, label]) => (
+              <button key={id} type="button" aria-pressed={dayKey === id} onClick={() => { setDayKey(id); setRemFilter(id); setOpen(null); setSpot(null) }}>{label}</button>
+            ))}
+          </div>
+          <div className="bd-stats">{planned} planned, {day.blocks.length} {day.blocks.length === 1 ? 'block' : 'blocks'}, {day.meetings.length} {day.meetings.length === 1 ? 'meeting' : 'meetings'}</div>
+          <div className="bd-spacer" />
+          {loadError && <span className="bd-err">Could not load everything: {loadError}</span>}
+          <a className="bd-linkbtn" href="#">Back to Today</a>
+        </header>
+
+        <main className="bd-desk">
+          <nav className="bd-menu" aria-label="Sources">
+            <div>
+              <h2>
+                <button type="button" className="bd-fold" aria-expanded={!fold.rem} onClick={() => setFold((f) => ({ ...f, rem: !f.rem }))}><Caret folded={fold.rem} />Reminders</button>
+                <span className="bd-src">{inSection(dayKey).filter((t) => !t.done).length} open {dayLabel}</span>
+              </h2>
+              {!fold.rem && (
+                <>
+                  <div className="bd-chips">
+                    {SECTIONS.map((s) => (
+                      <button key={s.id} type="button" className="bd-fchip" aria-pressed={remFilter === s.id} onClick={() => setRemFilter(s.id)}>
+                        {s.label} {inSection(s.id).filter((t) => !t.done).length}
+                      </button>
+                    ))}
+                  </div>
+                  {rem.loading && !shownReminders.length
+                    ? <div className="bd-quiet">Loading reminders.</div>
+                    : shownReminders.length
+                      ? shownReminders.map((t) => menuRow(t))
+                      : <div className="bd-quiet">Nothing due {SECTIONS.find((s) => s.id === remFilter).label.toLowerCase()}.</div>}
+                  {sectionDue[remFilter] && (
+                    <AddLine placeholder={`Add a reminder for ${M.shortDate(sectionDue[remFilter])}`} onAdd={(v) => addReminder(v, sectionDue[remFilter])} />
+                  )}
+                </>
+              )}
+            </div>
+
+            <div>
+              <h2>
+                <button type="button" className="bd-fold" aria-expanded={!fold.cp} onClick={() => setFold((f) => ({ ...f, cp: !f.cp }))}><Caret folded={fold.cp} />Course+</button>
+                <span className="bd-src">{projects.length} active</span>
+              </h2>
+              {!fold.cp && (
+                <>
+                  {course.loading && !projects.length && <div className="bd-quiet">Loading projects.</div>}
+                  {projects.map((p) => {
+                    const shown = shownTasks(p)
+                    const free = shown.filter((t) => !where.has(`c:${t.id}`))
+                    const hidden = p.tasks.length - shown.length
+                    return (
+                      <div key={p.id}>
+                        <div className="bd-phead" {...(free.length ? { 'data-drag': 'mproj', 'data-id': p.id } : {})}>
+                          <Dot pillar={p.pillar} />
+                          <span className="bd-pn">{p.name}</span>
+                          <span className="bd-src">{p.tasks.length} open</span>
+                          {free.length > 0 && (
+                            <button type="button" className="bd-plus" title="Put the listed tasks on the board as one group" aria-label={`Put ${p.name} on the board`} onClick={() => place(free.map((t) => `c:${t.id}`), null, { group: true, name: p.name })}>+</button>
+                          )}
+                        </div>
+                        {shown.map((t) => tasks.get(`c:${t.id}`)).filter(Boolean).map((t) => menuRow(t, true))}
+                        {[...cpDone.values()].filter((t) => t.projId === p.id && !p.tasks.some((x) => x.id === t.id)).map((t) => menuRow({ ...t, done: true }, true))}
+                        {(hidden > 0 || expanded.has(p.id)) && (
+                          <button type="button" className="bd-more" onClick={() => setExpanded((prev) => { const s = new Set(prev); if (s.has(p.id)) s.delete(p.id); else s.add(p.id); return s })}>
+                            {expanded.has(p.id) ? 'Show fewer' : `${hidden} more`}
+                          </button>
+                        )}
+                        <AddLine sub placeholder={`Add a task to ${p.name}`} onAdd={(v) => addCourseTask(p, v)} />
+                      </div>
+                    )
+                  })}
+                </>
+              )}
+            </div>
+          </nav>
+
+          <section className="bd-tablecol" aria-label="Open space">
+            <form
+              className="bd-entry"
+              autoComplete="off"
+              onSubmit={(e) => {
+                e.preventDefault()
+                const v = entry.trim()
+                if (!v) return
+                addReminder(v, date, null, curDom)
+                setEntry('')
+                setEntryDom(null)
+              }}
+            >
+              <input type="text" value={entry} placeholder={`Add a task for ${dayLabel}, or double-click the open space`} aria-label={`Add a task for ${dayLabel}`} onChange={(e) => setEntry(e.target.value)} />
+              <button type="button" className="bd-domchip" title="Click to switch between Work and Life" onClick={() => setEntryDom(curDom === 'work' ? 'life' : 'work')}>
+                <Dot pillar={curDom === 'work' ? 'arrow' : 'life'} />{curDom === 'work' ? 'Work' : 'Life'}
+              </button>
+            </form>
+
+            <div
+              className="bd-table"
+              ref={tableRef}
+              style={{ minHeight: tableHeight }}
+              onClick={clicked((e) => { if (e.target === tableRef.current) setOpen(null) })}
+              onDoubleClick={(e) => {
+                if (e.target !== tableRef.current) return
+                const r = tableRef.current.getBoundingClientRect()
+                setSpot(M.clampPos(e.clientX - r.left - 12, e.clientY - r.top - 16, tableWidth()))
+              }}
+            >
+              <span className="bd-hint bd-mono">Open space</span>
+              {!nodes.length && !spot && (
+                <div className="bd-emptyspace">Nothing laid out for {dayLabel} yet. Drag tasks in from the menu, or double-click here to add one.</div>
+              )}
+              {nodes.map((n) => {
+                const ts = taskList(n.items)
+                if (!ts.length) return null
+                const isOpen = open?.type === 'node' && open.id === n.id
+                return (
+                  <div
+                    key={n.id}
+                    className={`bd-node ${n.group ? 'stack' : 'single'}${isOpen ? ' open' : ''}`}
+                    data-node={n.id}
+                    data-drag="node"
+                    data-id={n.id}
+                    style={{ left: n.x, top: n.y }}
+                    tabIndex={0}
+                    role="button"
+                    aria-label={`Open ${n.group ? n.name : ts[0].title}`}
+                    onClick={clicked(() => setOpen({ type: 'node', id: n.id }))}
+                    onKeyDown={(e) => { if (e.key === 'Enter') setOpen({ type: 'node', id: n.id }) }}
+                  >
+                    {n.group ? (
+                      <>
+                        <div className="bd-nhead"><span className="bd-nname">{n.name}</span><span className="bd-ncount">{ts.filter((t) => t.done).length}/{ts.length}</span></div>
+                        {ts.slice(0, 4).map((t) => (
+                          <div key={t.key} className={`bd-pv${t.done ? ' done' : ''}`}><Dot pillar={t.pillar} /><span>{t.title}</span></div>
+                        ))}
+                        {ts.length > 4 && <div className="bd-src">and {ts.length - 4} more</div>}
+                      </>
+                    ) : (
+                      <>
+                        <div className={`bd-ntitle${ts[0].done ? ' done' : ''}`}>{ts[0].title}</div>
+                        <div className="bd-nmeta">
+                          <Dot pillar={ts[0].pillar} />
+                          {ts[0].kind && <span className={`bd-kind ${ts[0].kind}`}>{M.KIND_LABEL[ts[0].kind]}</span>}
+                          {ts[0].src === 'cp' && <span className="bd-src">{ts[0].proj}</span>}
+                          {ts[0].src === 'pending' && <span className="bd-src">syncing</span>}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )
+              })}
+              {spot && (
+                <input
+                  className="bd-spotinput"
+                  style={{ left: spot.x, top: spot.y }}
+                  autoFocus
+                  placeholder="New task"
+                  aria-label="New task here"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') { e.stopPropagation(); setSpot(null) }
+                    if (e.key === 'Enter') {
+                      const v = e.target.value.trim()
+                      if (v) addReminder(v, date, spot)
+                      setSpot(null)
+                    }
+                  }}
+                  onBlur={() => setSpot(null)}
+                />
+              )}
+              <div className="bd-pushrow" style={{ gridTemplateColumns: `repeat(${pushTargets.length}, minmax(0, 1fr))` }}>
+                {pushTargets.map((p) => (
+                  <div key={p.id} className="bd-push" data-when={p.id}><span className="bd-mono">Push to {p.label}</span><span className="bd-mono">{M.shortDate(p.date)}</span></div>
+                ))}
+              </div>
+            </div>
+          </section>
+
+          <aside className="bd-calcol" aria-label="Calendar">
+            <h2>
+              <button type="button" className="bd-fold" aria-expanded={!fold.cal} onClick={() => setFold((f) => ({ ...f, cal: !f.cal }))}><Caret folded={fold.cal} />Calendar</button>
+              <span className="bd-src">work + personal</span>
+            </h2>
+            {!fold.cal && (
+              <>
+                <div className="bd-lanes"><span className="bd-mono">Your blocks</span><span className="bd-mono">Meetings</span></div>
+                <div className="bd-grid" ref={gridRef} style={{ height: gridHeight }}>
+                  {Array.from({ length: (M.DAY_END - M.DAY_START) / 60 }, (_, i) => M.DAY_START + i * 60).map((m) => (
+                    <div key={m} className="bd-hr" style={{ top: M.yOf(m) }}><span>{M.fmtHour(m)}</span></div>
+                  ))}
+                  {meetings.map((g) => {
+                    const top = M.yOf(Math.max(g.start, M.DAY_START))
+                    const bottom = M.yOf(Math.min(g.start + g.dur, M.DAY_END))
+                    return (
+                      <div key={g.id} className={`bd-mtg${g.lap ? ' lap' : ''}`} style={{ top, height: Math.max(bottom - top - 2, 12) }} title={`${g.title}, ${M.fmtTime(g.start)} to ${M.fmtTime(g.start + g.dur)}`}>
+                        <span className="bd-mtt">{g.title}</span>
+                      </div>
+                    )
+                  })}
+                  {day.blocks.filter((b) => b.start + b.dur > M.DAY_START && b.start < M.DAY_END).map((b) => {
+                    const its = day.itemsByBlock.get(b.id) ?? []
+                    const top = M.yOf(Math.max(b.start, M.DAY_START))
+                    const height = M.yOf(Math.min(b.start + b.dur, M.DAY_END)) - top - 2
+                    const isOpen = open?.type === 'block' && open.id === b.id
+                    return (
+                      <div
+                        key={b.id}
+                        className={`bd-blk p-${b.pillar || b.type || 'life'}${isOpen ? ' open' : ''}`}
+                        data-blk={b.id}
+                        data-drag="blk"
+                        data-id={b.id}
+                        style={{ top, height }}
+                        tabIndex={0}
+                        role="button"
+                        aria-label={`Open block ${b.title}, ${M.fmtTime(b.start)}`}
+                        onClick={clicked(() => setOpen({ type: 'block', id: b.id }))}
+                        onKeyDown={(e) => { if (e.key === 'Enter') setOpen({ type: 'block', id: b.id }) }}
+                      >
+                        <div className="bd-bhead"><span className="bd-bn">{b.title}</span>{its.length > 0 && <span className="bd-ncount">{its.filter((i) => i.done).length}/{its.length}</span>}</div>
+                        {height >= 38 && <span className="bd-src">{M.fmtTime(b.start)} to {M.fmtTime(b.start + b.dur)}</span>}
+                        <span className="bd-rz top" data-rz="top" data-id={b.id} title="Pull to change the start" />
+                        <span className="bd-rz bot" data-rz="bot" data-id={b.id} title="Pull to change the end" />
+                      </div>
+                    )
+                  })}
+                  {dayKey === 'today' && nowMin > M.DAY_START && nowMin < M.DAY_END && <div className="bd-now" style={{ top: M.yOf(nowMin) }} />}
+                </div>
+                <div className="bd-quiet">
+                  {day.loading ? 'Loading the calendar.' : 'Meetings come from your calendars and cannot be moved here. Drop a task or a stack on the grid to block time, drag a block to move it, pull its top or bottom edge to stretch it.'}
+                </div>
+              </>
+            )}
+          </aside>
+        </main>
+      </div>
+
+      {openNode && (
+        <aside className="bd-drawer" aria-label="Inside view">
+          <div className="bd-dtop">
+            <span className="bd-mono">{openNode.group ? `Group, ${openNode.items.length} inside` : 'Task'}</span>
+            <button type="button" className="bd-linkbtn" onClick={() => setOpen(null)}>Close</button>
+          </div>
+          {openNode.group && (
+            <input
+              key={openNode.id}
+              className="bd-gname"
+              defaultValue={openNode.name}
+              aria-label="Group name"
+              autoFocus={focusName}
+              onFocus={(e) => { if (focusName) { e.target.select(); setFocusName(false) } }}
+              onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur() }}
+              onBlur={(e) => setLayout((prev) => M.renameNode(prev, date, openNode.id, e.target.value))}
+            />
+          )}
+          <div className="bd-dacts">
+            {openNode.group && (
+              <>
+                <button type="button" className="bd-btn" onClick={() => taskList(openNode.items).filter((t) => !t.done).forEach((t) => tickTask(t.key))}>Tick all</button>
+                <button type="button" className="bd-btn" onClick={() => { setLayout((prev) => M.ungroup(prev, date, openNode.id, tableWidth())); setOpen(null) }}>Ungroup</button>
+              </>
+            )}
+            {pushTargets.map((p) => (
+              <button key={p.id} type="button" className="bd-btn" onClick={() => push(openNode.items, p.id)}>Push to {p.label}</button>
+            ))}
+          </div>
+          <div>
+            {taskList(openNode.items).map((t) => (
+              <ItemRow
+                key={t.key}
+                title={t.title}
+                done={t.done}
+                onTick={() => tickTask(t.key)}
+                onTakeOut={openNode.group ? () => setLayout((prev) => M.takeOut(prev, date, openNode.id, t.key, tableWidth())) : null}
+                {...itemProps(t.key, openNode.group ? openNode.name : null, openNode.items)}
+              />
+            ))}
+          </div>
+          {related.map(({ p, free }) => (
+            <div key={p.id} className="bd-related">
+              <span className="bd-mono">Possibly related in Course+, {p.name}</span>
+              {free.map((x) => (
+                <div key={x.id} className="bd-rel"><span>{x.label}</span><button type="button" className="bd-textbtn" onClick={() => absorbInto(openNode.id, [`c:${x.id}`])}>Pull in</button></div>
+              ))}
+            </div>
+          ))}
+        </aside>
+      )}
+
+      {openBlock && (() => {
+        const its = day.itemsByBlock.get(openBlock.id) ?? []
+        const keys = its.map(itemKey).filter(Boolean)
+        return (
+          <aside className="bd-drawer" aria-label="Inside view">
+            <div className="bd-dtop">
+              <span className="bd-mono">Block, {M.fmtTime(openBlock.start)} to {M.fmtTime(openBlock.start + openBlock.dur)}</span>
+              <button type="button" className="bd-linkbtn" onClick={() => setOpen(null)}>Close</button>
+            </div>
+            <input
+              key={openBlock.id}
+              className="bd-gname"
+              defaultValue={openBlock.title}
+              aria-label="Block name"
+              onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur() }}
+              onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== openBlock.title) day.updateBlock(openBlock.id, { title: v }) }}
+            />
+            <div className="bd-dacts">
+              <span className="bd-mono">Length</span>
+              {LENGTHS.map((m) => (
+                <button key={m} type="button" className={`bd-btn${openBlock.dur === m ? ' on' : ''}`} onClick={() => day.updateBlock(openBlock.id, { dur: m, start: Math.min(openBlock.start, M.DAY_END - m) })}>{m} min</button>
+              ))}
+            </div>
+            <div className="bd-dacts">
+              {keys.length > 0 && <button type="button" className="bd-btn" onClick={() => unblock(openBlock.id, 'node')}>Take off calendar</button>}
+              {its.length === 0 && <button type="button" className="bd-btn" onClick={() => { day.deleteBlock(openBlock.id); setOpen(null) }}>Delete block</button>}
+            </div>
+            {!its.length && <div className="bd-quiet">Nothing inside yet. Drop tasks or a stack onto this block, or type a step below.</div>}
+            <div>
+              {its.map((it) => {
+                const key = itemKey(it)
+                const linked = key ? itemProps(key, openBlock.title, keys) : { pillar: openBlock.pillar, source: 'Typed into this block', canAct: false }
+                return (
+                  <ItemRow
+                    key={it.id}
+                    title={it.label}
+                    done={it.done}
+                    onTick={() => tickItem(it)}
+                    onTakeOut={key ? async () => {
+                      await day.removeItems([it.id])
+                      setLayout((prev) => {
+                        const links = { ...prev.links }
+                        delete links[it.id]
+                        return M.placeNode({ ...prev, links }, date, [key], M.freeSpot(M.dayNodes(prev, date), tableWidth()))
+                      })
+                    } : null}
+                    {...linked}
+                  />
+                )
+              })}
+            </div>
+            <AddLine placeholder="Add a step to this block" onAdd={(v) => day.addItems(openBlock.id, [{ label: v }])} />
+          </aside>
+        )
+      })()}
+
+      {toast && <div className="bd-toast" role="status">{toast}</div>}
+    </div>
+  )
+}

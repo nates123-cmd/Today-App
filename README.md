@@ -14,3 +14,27 @@ The React Compiler is not enabled on this template because of its impact on dev 
 ## Expanding the ESLint configuration
 
 If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+
+## Board (laptop)
+
+`#board` is a planning screen for a laptop. Left: a menu of Apple Reminders
+(default list, dated, filtered by day) and Course+ projects. Middle: open space.
+Drag tasks in, drop one on another to stack them into a group, click a stack to
+go inside. Right: the day's calendar. Drop a task or a stack on it to block
+time, drag a block to move it, pull an edge to stretch it. Works for today and
+tomorrow.
+
+- Code: `src/surfaces/Board.jsx`, `src/lib/boardModel.js` (pure rules, tested in
+  `tests/boardModel.test.js`), `src/lib/useBoardData.js`, `src/board.css`.
+- Tasks and blocks are the same rows the phone app uses. Ticks and due-date
+  changes go through `today_reminder_actions`, so they reach Apple Reminders on
+  the Mac agent's next run.
+- Only the open-space layout (positions, groups, group names, kind of work,
+  start text) is new state. It lives in `localStorage` (`today.board.v1`) on the
+  laptop and is never written into a reminder or a Course+ task.
+- As a Mac app: open the live site in Chrome (Install) or Safari (File, Add to
+  Dock). An installed window that is wide and mouse-driven opens on the Board
+  (`src/Root.jsx`).
+- To look at it without a login or real data: `npm run dev`, then open
+  `/board-preview.html`. It runs the real Board against in-memory tables
+  (`src/boardPreviewFetch.js`); `window.__boardWrites` lists every write.
