@@ -181,6 +181,8 @@ body.bd-resizing, body.bd-resizing * { cursor: ns-resize !important; }
 .board .bd-btn { font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; border: 1px solid var(--divider-strong); border-radius: var(--bd-radius); padding: 5px 9px; color: var(--ink-secondary); white-space: nowrap; }
 .board .bd-btn:hover, .board .bd-btn.on { border-color: var(--accent); color: var(--accent); }
 .bd-item { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 10px; padding: 12px 0; border-top: 1px solid var(--divider-strong); }
+.bd-item[data-drag] { cursor: grab; }
+.bd-item.bd-ghost { padding: 10px 12px; }
 .bd-item.done .bd-ittl { text-decoration: line-through; color: var(--ink-tertiary); }
 .bd-ib { min-width: 0; display: flex; flex-direction: column; gap: 7px; }
 .bd-itop { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }

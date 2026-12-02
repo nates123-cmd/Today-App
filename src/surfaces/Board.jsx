@@ -67,9 +67,11 @@ function AddLine({ placeholder, onAdd, sub }) {
 }
 
 // One task as it appears inside a group or a block.
-function ItemRow({ title, done, pillar, source, kind, start, canAct, onTick, onKind, onStart, onCopy, onTakeOut }) {
+// `drag`: [kind, id] makes the row draggable out of the inside view, onto a
+// push zone, the open space or another group.
+function ItemRow({ title, done, pillar, source, kind, start, canAct, onTick, onKind, onStart, onCopy, onTakeOut, drag }) {
   return (
-    <div className={`bd-item${done ? ' done' : ''}`}>
+    <div className={`bd-item${done ? ' done' : ''}`} {...(drag ? { 'data-drag': drag[0], 'data-id': drag[1] } : {})}>
       <button type="button" className="bd-check" aria-pressed={done} aria-label={`Done: ${title}`} onClick={onTick} />
       <div className="bd-ib">
         <div className="bd-itop">
@@ -301,8 +303,10 @@ export default function Board() {
   }
 
   const offBoard = (keys) => {
+    // The inside view is left alone on purpose. It closes by itself when its
+    // group is gone, and it has to stay open while he drags tasks out of it one
+    // at a time.
     setLayout((prev) => M.removeKeys(M.removeKeys(prev, today, keys), tomorrow, keys))
-    setOpen(null)
   }
 
   const push = (keys, whenId) => {
@@ -367,6 +371,26 @@ export default function Board() {
 
   // Take a block's tasks back off the calendar. Only tasks that came from
   // Reminders or Course+ can return; steps typed into the block stay in it.
+  // One task dragged out of a calendar block's inside view. It leaves the block
+  // first, then goes wherever it was dropped. Only tasks that came from
+  // Reminders or Course+ can leave; a step typed into the block has nowhere to go.
+  const moveBlockItem = async (itemId, target, targetId, pos) => {
+    const item = day.items.find((it) => it.id === itemId)
+    const key = item && itemKey(item)
+    if (!key) return
+    await day.removeItems([itemId])
+    setLayout((prev) => {
+      const links = { ...prev.links }
+      delete links[itemId]
+      const next = { ...prev, links }
+      if (target === 'table') return M.placeNode(next, date, [key], pos)
+      if (target === 'node') return M.absorb(next, date, targetId, [key], 'New group').layout
+      return next
+    })
+    if (target === 'when') push([key], targetId)
+    else if (target === 'menu') say('Back in the menu.')
+  }
+
   const unblock = async (blockId, mode, arg) => {
     const items = day.itemsByBlock.get(blockId) ?? []
     const back = items.filter((it) => !it.done && itemKey(it))
@@ -521,7 +545,7 @@ export default function Board() {
   // No dependency list: refreshed after every render, so a drop always acts on
   // the data that is on screen.
   useEffect(() => {
-    live.current = { nodes, day, projects, where, tasks, place, absorbInto, offBoard, push, toCalendar, intoBlock, unblock, shownTasks, setLayout, date, tableWidth }
+    live.current = { nodes, day, projects, where, tasks, place, absorbInto, offBoard, push, toCalendar, intoBlock, unblock, moveBlockItem, shownTasks, setLayout, date, tableWidth }
   })
 
   useEffect(() => {
@@ -651,6 +675,11 @@ export default function Board() {
         return M.clampPos(e.clientX - r.left - d.ox, e.clientY - r.top - d.oy, L.tableWidth())
       }
 
+      if (d.kind === 'bitem') {
+        if (['when', 'table', 'node', 'menu'].includes(t.kind)) L.moveBlockItem(d.id, t.kind, t.id, t.kind === 'table' ? tablePos() : null)
+        return
+      }
+
       if (d.kind === 'blk') {
         const b = L.day.blocks.find((x) => x.id === d.id)
         if (!b) return
@@ -674,7 +703,7 @@ export default function Board() {
       else if (t.kind === 'blk') L.intoBlock(t.id, keys)
       else if (t.kind === 'grid') L.toCalendar(keys, gridY(e, d.oy), opts)
       else if (t.kind === 'when') L.push(keys, t.id)
-      else if (t.kind === 'menu') { if (srcNode) L.offBoard(keys) }
+      else if (t.kind === 'menu') { if (srcNode || d.kind === 'item') L.offBoard(keys) }
       else if (srcNode) L.setLayout((prev) => M.moveNode(prev, L.date, srcNode.id, tablePos()))
       else L.place(keys, tablePos(), opts)
     }
@@ -1101,6 +1130,7 @@ export default function Board() {
             {taskList(openNode.items).map((t) => (
               <ItemRow
                 key={t.key}
+                drag={t.done ? null : ['item', t.key]}
                 title={t.title}
                 done={t.done}
                 onTick={() => tickTask(t.key)}
@@ -1161,6 +1191,7 @@ export default function Board() {
                 return (
                   <ItemRow
                     key={it.id}
+                    drag={key && !it.done ? ['bitem', it.id] : null}
                     title={it.label}
                     done={it.done}
                     onTick={() => tickItem(it)}
