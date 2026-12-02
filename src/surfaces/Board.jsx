@@ -102,8 +102,11 @@ function ItemRow({ title, done, pillar, source, kind, start, canAct, onTick, onK
 }
 
 export default function Board() {
-  const [today] = useState(() => todayISO())
-  const [tomorrow] = useState(() => tomorrowISO())
+  // Re-read on a timer (below), not frozen at mount: the Board gets left open
+  // overnight after planning tomorrow, and a frozen date would have the header,
+  // the calendar and every due date it writes a day behind in the morning.
+  const [today, setToday] = useState(() => todayISO())
+  const [tomorrow, setTomorrow] = useState(() => tomorrowISO())
   const [dayKey, setDayKey] = useState(() => (isPlanningTomorrow() ? 'tom' : 'today'))
   const date = dayKey === 'today' ? today : tomorrow
 
@@ -136,8 +139,17 @@ export default function Board() {
     try { localStorage.setItem(FOLD_KEY, JSON.stringify(fold)) } catch { /* private window */ }
   }, [fold])
   useEffect(() => {
-    const t = setInterval(() => setNowMin(new Date().getHours() * 60 + new Date().getMinutes()), 60 * 1000)
-    return () => clearInterval(t)
+    const tick = () => {
+      setNowMin(new Date().getHours() * 60 + new Date().getMinutes())
+      setToday(todayISO())
+      setTomorrow(tomorrowISO())
+    }
+    const t = setInterval(tick, 60 * 1000)
+    document.addEventListener('visibilitychange', tick)
+    return () => {
+      clearInterval(t)
+      document.removeEventListener('visibilitychange', tick)
+    }
   }, [])
 
   const say = useCallback((msg) => {
@@ -179,7 +191,7 @@ export default function Board() {
     }
     const pillarOf = (key, title) => ((layout.doms[key] ?? M.guessDom(title, workWords)) === 'work' ? 'arrow' : 'life')
     for (const r of rem.rows) {
-      const key = `r:${r.id}`
+      const key = r.key
       m.set(key, {
         key, src: 'rem', title: r.title, due: r.dueDate, section: M.sectionOf(r.dueDate, now), late: -(daysFromToday(r.dueDate, now) ?? 0),
         done: r.completed, row: r, pillar: pillarOf(key, r.title), kind: kindOf(key, r.title),
@@ -209,7 +221,7 @@ export default function Board() {
     if (!loaded) return
     setLayout((prev) => {
       const swapped = M.reconcilePending(prev, rem.rows)
-      const valid = new Set([...tasks.keys(), ...swapped.pending.map((p) => p.key), ...rem.rows.map((r) => `r:${r.id}`)])
+      const valid = new Set([...tasks.keys(), ...swapped.pending.map((p) => p.key), ...rem.rows.map((r) => r.key)])
       const next = M.pruneLayout(swapped, valid, [today, tomorrow])
       return JSON.stringify(next) === JSON.stringify(prev) ? prev : next
     })
@@ -378,6 +390,14 @@ export default function Board() {
     const t = tasks.get(key)
     if (!t) return
     if (t.src === 'pending') return say('That reminder is still syncing to Apple. Try again in a few minutes.')
+    // A task sitting in a calendar block is ticked through its block item, so
+    // the block's checklist (here and on the phone) agrees with the source.
+    const w = where.get(key)
+    if (w?.type === 'block') {
+      const d = w.day === 'today' ? dayToday : dayTom
+      const item = d.items.find((it) => itemKey(it) === key && it.done === t.done)
+      if (item) return tickItem(item, d)
+    }
     if (t.src === 'rem') {
       rem.setCompleted(t.row, !t.done)
       say(t.done ? 'Reopened in Reminders.' : 'Done. Reminders on your phone updates within about five minutes.')
@@ -390,13 +410,17 @@ export default function Board() {
       else m.delete(key)
       return m
     })
-    const ok = await setCourseTaskDone(t.id, next)
+    // Undoing a tick puts the task back in the lane it came from. The generic
+    // "not done" patch would drop a Now task into the Icebox.
+    let ok = true
+    if (next) ok = await setCourseTaskDone(t.id, true)
+    else await course.updateTaskStatus(t.id, t.status)
     await course.refresh()
     say(ok ? (next ? 'Done in Course+.' : 'Reopened in Course+.') : 'Course+ did not accept that. Check your connection.')
   }
 
-  const tickItem = async (item) => {
-    const next = await day.toggleItem(item)
+  const tickItem = async (item, d = day) => {
+    const next = await d.toggleItem(item)
     const key = itemKey(item)
     const t = key && tasks.get(key)
     if (t?.src === 'rem') rem.setCompleted(t.row, next)

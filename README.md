@@ -32,6 +32,9 @@ tomorrow.
 - Only the open-space layout (positions, groups, group names, kind of work,
   start text) is new state. It lives in `localStorage` (`today.board.v1`) on the
   laptop and is never written into a reminder or a Course+ task.
+- As a Mac app: open the live site in Chrome (Install) or Safari (File, Add to
+  Dock). An installed window that is wide and mouse-driven opens on the Board
+  (`src/Root.jsx`).
 - To look at it without a login or real data: `npm run dev`, then open
   `/board-preview.html`. It runs the real Board against in-memory tables
   (`src/boardPreviewFetch.js`); `window.__boardWrites` lists every write.

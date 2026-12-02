@@ -149,11 +149,12 @@ describe('layout', () => {
   it('prunes tasks that are gone and days that are over', () => {
     let l = M.placeNode(M.emptyLayout(), D, ['r:1', 'r:2'], pos, { name: 'A' })
     l = M.placeNode(l, '2026-11-30', ['r:9'], pos)
-    l = { ...l, kinds: { 'r:1': 'deep', 'r:2': 'phys' } }
+    l = { ...l, kinds: { 'r:1': 'deep', 'r:2': 'phys' }, links: { itemA: 'r:1', itemB: 'r:2' } }
     const pruned = M.pruneLayout(l, new Set(['r:1']), [D, '2026-12-02'])
     expect(Object.keys(pruned.days)).toEqual([D])
     expect(M.dayNodes(pruned, D)[0]).toMatchObject({ items: ['r:1'], group: false })
     expect(pruned.kinds).toEqual({ 'r:1': 'deep' })
+    expect(pruned.links).toEqual({ itemA: 'r:1' })
   })
   it('swaps a placeholder for the real reminder once Apple has made it', () => {
     let l = { ...M.emptyLayout(), pending: [{ key: 'p:a', title: 'Call the dentist', due: D, at: 1 }], kinds: { 'p:a': 'deep' }, links: { item1: 'p:a' } }
@@ -165,6 +166,11 @@ describe('layout', () => {
     expect(items(done)).toEqual([['r:x']])
     expect(done.kinds).toEqual({ 'r:x': 'deep' })
     expect(done.links).toEqual({ item1: 'r:x' })
+  })
+  it('swaps to the key the reminder row carries (Apple id), not its row id', () => {
+    const l = M.placeNode({ ...M.emptyLayout(), pending: [{ key: 'p:a', title: 'Chairs', due: D, at: 1 }] }, D, ['p:a'], pos)
+    const done = M.reconcilePending(l, [{ id: 'row-uuid', key: 'r:apple-1', title: 'Chairs', dueDate: D }])
+    expect(items(done)).toEqual([['r:apple-1']])
   })
   it('matches two placeholders with the same title to two different reminders', () => {
     const l = { ...M.emptyLayout(), pending: [{ key: 'p:a', title: 'Chairs', due: D, at: 1 }, { key: 'p:b', title: 'Chairs', due: D, at: 2 }] }

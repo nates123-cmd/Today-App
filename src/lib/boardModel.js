@@ -350,7 +350,9 @@ export function pruneLayout(layout, validKeys, keepDates) {
     if (nodes.length) days[date] = { nodes }
   }
   const keep = (obj) => Object.fromEntries(Object.entries(obj ?? {}).filter(([k]) => validKeys.has(k)))
-  return { ...layout, days, kinds: keep(layout.kinds), starts: keep(layout.starts), doms: keep(layout.doms) }
+  // A link (block item -> reminder) is only worth keeping while its reminder exists.
+  const links = Object.fromEntries(Object.entries(layout.links ?? {}).filter(([, key]) => validKeys.has(key)))
+  return { ...layout, days, links, kinds: keep(layout.kinds), starts: keep(layout.starts), doms: keep(layout.doms) }
 }
 
 // A reminder typed on the Board exists only as a queued "create" until the Mac
@@ -368,7 +370,7 @@ export function reconcilePending(layout, reminders) {
     )
     if (match) {
       used.add(match.id)
-      swaps.set(p.key, `r:${match.id}`)
+      swaps.set(p.key, match.key ?? `r:${match.id}`)
     } else still.push(p)
   }
   if (!swaps.size) return layout

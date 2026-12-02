@@ -29,6 +29,12 @@ const ITEMS = 'block_items'
 function reminderFromRow(row) {
   return {
     id: row.id,
+    // The Board's handle for this reminder. Apple's identifier, not the row
+    // uuid: the ingest deletes a row once the reminder is completed and makes a
+    // NEW row if it is reopened, and a task must keep its place on the board,
+    // its kind and its block link across that. Rows from the id-less era have
+    // no source_id and fall back to the row id.
+    key: `r:${row.source_id || row.id}`,
     sourceId: row.source_id,
     title: row.title,
     notes: row.notes,
@@ -62,10 +68,16 @@ export function useBoardReminders() {
     }
     setError(null)
     const fresh = (data ?? []).map(reminderFromRow)
-    const freshIds = new Set(fresh.map((r) => r.id))
-    // Keep what was ticked this session on screen, struck through, so a tick
-    // can be undone. The query above only returns open rows.
-    setRows((prev) => [...fresh, ...prev.filter((r) => r.completed && !freshIds.has(r.id))])
+    const freshKeys = new Set(fresh.map((r) => r.key))
+    // The query above only returns open rows that exist right now. Two kinds of
+    // local row have to survive it:
+    //   - ticked this session: kept on screen, struck through, so the tick can
+    //     be undone.
+    //   - reopened this session: once the Mac agent has applied a "complete",
+    //     the ingest deletes the row, so an undo has nothing to update and the
+    //     reminder only returns after the agent reopens it in Apple and pushes
+    //     it back. Until then the local copy holds its place.
+    setRows((prev) => [...fresh, ...prev.filter((r) => (r.completed || r.reopened) && !freshKeys.has(r.key))])
     setLoading(false)
   }, [])
 
@@ -92,7 +104,7 @@ export function useBoardReminders() {
   // queued action the next push from the Mac would bring the reminder back.
   const setCompleted = useCallback(
     async (reminder, completed) => {
-      setRows((prev) => prev.map((r) => (r.id === reminder.id ? { ...r, completed } : r)))
+      setRows((prev) => prev.map((r) => (r.key === reminder.key ? { ...r, completed, reopened: !completed } : r)))
       const { error } = await supabase.from(REMINDERS).update({ completed }).eq('id', reminder.id)
       if (error) console.error('today_reminders complete', error)
       await queue(completed ? 'complete' : 'uncomplete', reminder.sourceId)
@@ -106,7 +118,12 @@ export function useBoardReminders() {
       setRows((prev) => prev.map((r) => (r.id === reminder.id ? { ...r, dueDate: dueISO } : r)))
       const { error } = await supabase.from(REMINDERS).update({ due_date: dueISO }).eq('id', reminder.id)
       if (error) console.error('today_reminders set_due', error)
-      await queue('set_due', reminder.sourceId, { due: dueISO })
+      // A reminder with a time of day keeps it. remkit replaces the whole due
+      // value, so a date-only payload would turn "Thursday 2:30 PM" into an
+      // all-day reminder and leave its alarm on the old day.
+      const time = (reminder.dueTime || '').slice(0, 5)
+      const due = time && time !== '00:00' ? `${dueISO} ${time}` : dueISO
+      await queue('set_due', reminder.sourceId, { due })
     },
     [queue]
   )
@@ -173,10 +190,32 @@ function itemFromRow(r) {
     source: r.source,
     cpTaskId: r.cp_task_id,
     label: r.label,
-    done: r.done,
+    done: !!r.done,
     startedAt: r.started_at,
     elapsedSeconds: r.elapsed_seconds ?? 0,
+    recurringKey: r.recurring_key,
+    estMinutes: r.est_minutes,
   }
+}
+
+// What useBlockItems.recordRun does on the phone: a recurring item that had
+// time on the clock when it was completed adds that run to its history. An
+// untimed tick records nothing, so it cannot drag the average to zero.
+async function recordRecurringRun(item, seconds, date) {
+  if (!item.recurringKey || seconds <= 0) return
+  const found = await supabase.from('recurring_items').select('*').eq('key', item.recurringKey)
+  if (found.error) {
+    console.error('recurring_items read', found.error)
+    return
+  }
+  const existing = (found.data ?? [])[0]
+  const run = { total_seconds: (existing?.total_seconds ?? 0) + seconds, last_seconds: seconds, last_run_on: date }
+  const res = existing
+    ? await supabase.from('recurring_items').update({ ...run, runs: (existing.runs ?? 0) + 1 }).eq('id', existing.id)
+    : await supabase
+        .from('recurring_items')
+        .insert({ ...run, runs: 1, key: item.recurringKey, label: item.label, est_minutes: item.estMinutes ?? null })
+  if (res.error) console.error('recurring_items run', res.error)
 }
 
 export function useBoardDay(date) {
@@ -207,7 +246,16 @@ export function useBoardDay(date) {
     reload()
   }, [reload, visibilityKey])
 
-  const visible = useMemo(() => filterDismissed(dedupeBlocks(rows), dismissed), [rows, dismissed])
+  // dedupeBlocks collapses rows with the same start hour and title. It exists
+  // for calendar events the ingest inserted more than once, and it must only
+  // touch those: two of his own blocks can share a start and a title ("Arrow"
+  // at 9:00 on the phone, a group named "Arrow" dropped at 9:00 here), and
+  // deduping them would hide a block and strand the tasks inside it.
+  const visible = useMemo(() => {
+    const events = dedupeBlocks(rows.filter((b) => b.type === 'meeting'))
+    const own = rows.filter((b) => b.type !== 'meeting')
+    return filterDismissed([...events, ...own], dismissed)
+  }, [rows, dismissed])
   // Calendar events are read-only. Proposals are suggestions the phone app
   // owns ("tapping Propose replaces all of them"), so the Board leaves them out
   // rather than let him plan on top of something that can vanish.
@@ -276,6 +324,14 @@ export function useBoardDay(date) {
         return null
       }
       const added = entries.length ? await addItems(id, entries) : []
+      // The block went in but its tasks did not. Take the block back out and
+      // report failure, so the caller leaves the tasks where they were instead
+      // of announcing a block that holds nothing.
+      if (entries.length && !added.length) {
+        await supabase.from(BLOCKS).delete().eq('id', id)
+        await reload()
+        return null
+      }
       if (!entries.length) await reload()
       return { id, items: added }
     },
@@ -330,7 +386,14 @@ export function useBoardDay(date) {
   const toggleItem = useCallback(async (item) => {
     const next = !item.done
     const banked = next ? liveElapsed(item) : item.elapsedSeconds
-    setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, done: next } : i)))
+    // Mirror everything the row write below changes, not just `done`. If the
+    // local copy kept the old startedAt, an untick would write a stopwatch that
+    // was banked and stopped back to "running since this morning".
+    setItems((prev) =>
+      prev.map((i) =>
+        i.id === item.id ? { ...i, done: next, startedAt: next ? null : i.startedAt, elapsedSeconds: banked } : i
+      )
+    )
     const { error } = await supabase
       .from(ITEMS)
       .update({
@@ -341,9 +404,10 @@ export function useBoardDay(date) {
       })
       .eq('id', item.id)
     if (error) console.error('block_items toggle', error)
+    if (next) await recordRecurringRun(item, banked, date)
     if (item.cpTaskId) await setCourseTaskDone(item.cpTaskId, next)
     return next
-  }, [])
+  }, [date])
 
   return {
     date,
