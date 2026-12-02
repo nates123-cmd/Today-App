@@ -127,6 +127,7 @@ export default function Board() {
   const [entry, setEntry] = useState('')
   const [entryDom, setEntryDom] = useState(null)
   const [spot, setSpot] = useState(null) // { x, y } for a task typed straight into the open space
+  const [calSpot, setCalSpot] = useState(null) // start minute of a block being typed straight onto the calendar
   const [nowMin, setNowMin] = useState(() => new Date().getHours() * 60 + new Date().getMinutes())
 
   const tableRef = useRef(null)
@@ -435,16 +436,34 @@ export default function Board() {
     }
   }
 
-  const addReminder = (title, due, pos, dom) => {
+  // `intoNode`: add the new reminder straight into that group (or onto that
+  // single task, which makes the pair a group) instead of placing it by position.
+  const addReminder = (title, due, pos, dom, intoNode) => {
     const key = `p:${M.newId()}`
     rem.create(title, due)
     setLayout((prev) => {
       let next = { ...prev, pending: [...prev.pending, { key, title, due, at: Date.now() }] }
       if (dom) next = { ...next, doms: { ...next.doms, [key]: dom } }
+      if (intoNode) return M.absorb(next, date, intoNode, [key], 'New group').layout
       if (pos === undefined) return next
       return M.placeNode(next, date, [key], pos ?? M.freeSpot(M.dayNodes(next, date), tableWidth()))
     })
     say(`Added to Reminders, due ${M.shortDate(due)}. It reaches your phone within about five minutes.`)
+  }
+
+  // Something typed straight onto the calendar: a block at that time, named as
+  // typed, half an hour long to start. It is a block and nothing else. It does
+  // not create a reminder, so it shows on the phone's day grid but not in Apple
+  // Reminders. Tasks can be dropped into it afterwards.
+  const addBlock = async (title, start) => {
+    const res = await day.createBlock({
+      title,
+      pillar: M.guessDom(title, workWords) === 'work' ? 'arrow' : 'life',
+      start,
+      dur: 30,
+    })
+    if (!res) return say('Could not save the block. Nothing was changed.')
+    say(`Added ${M.fmtTime(start)} to ${M.fmtTime(start + 30)}. Pull the bottom edge to make it longer.`)
   }
 
   const addCourseTask = async (project, title) => {
@@ -785,7 +804,7 @@ export default function Board() {
           <h1>{M.longDate(date)}</h1>
           <div className="bd-days" role="group" aria-label="Day being planned">
             {[['today', 'Today'], ['tom', 'Tomorrow']].map(([id, label]) => (
-              <button key={id} type="button" aria-pressed={dayKey === id} onClick={() => { setDayKey(id); setRemFilter(id); setOpen(null); setSpot(null) }}>{label}</button>
+              <button key={id} type="button" aria-pressed={dayKey === id} onClick={() => { setDayKey(id); setRemFilter(id); setOpen(null); setSpot(null); setCalSpot(null) }}>{label}</button>
             ))}
           </div>
           <div className="bd-stats">{planned} planned, {day.blocks.length} {day.blocks.length === 1 ? 'block' : 'blocks'}, {day.meetings.length} {day.meetings.length === 1 ? 'meeting' : 'meetings'}</div>
@@ -968,7 +987,19 @@ export default function Board() {
             {!fold.cal && (
               <>
                 <div className="bd-lanes"><span className="bd-mono">Your blocks</span><span className="bd-mono">Meetings</span></div>
-                <div className="bd-grid" ref={gridRef} style={{ height: gridHeight }}>
+                <div
+                  className="bd-grid"
+                  ref={gridRef}
+                  style={{ height: gridHeight }}
+                  onDoubleClick={(e) => {
+                    // Empty time only: the grid itself or an hour line, never a block or a meeting.
+                    if (e.target !== gridRef.current && !e.target.closest('.bd-hr')) return
+                    const y = e.clientY - gridRef.current.getBoundingClientRect().top
+                    // The half hour the pointer is in, not the nearest one.
+                    const start = M.DAY_START + Math.floor((y / M.HOUR_PX) * 2) * 30
+                    setCalSpot(Math.max(M.DAY_START, Math.min(start, M.DAY_END - 30)))
+                  }}
+                >
                   {Array.from({ length: (M.DAY_END - M.DAY_START) / 60 }, (_, i) => M.DAY_START + i * 60).map((m) => (
                     <div key={m} className="bd-hr" style={{ top: M.yOf(m) }}><span>{M.fmtHour(m)}</span></div>
                   ))}
@@ -1007,10 +1038,29 @@ export default function Board() {
                       </div>
                     )
                   })}
+                  {calSpot != null && (
+                    <input
+                      className="bd-calinput"
+                      style={{ top: M.yOf(calSpot) }}
+                      autoFocus
+                      placeholder={`${M.fmtTime(calSpot)}, what is it?`}
+                      aria-label={`New block at ${M.fmtTime(calSpot)}`}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') { e.stopPropagation(); setCalSpot(null) }
+                        if (e.key === 'Enter') {
+                          const v = e.target.value.trim()
+                          const start = calSpot
+                          setCalSpot(null)
+                          if (v) addBlock(v, start)
+                        }
+                      }}
+                      onBlur={() => setCalSpot(null)}
+                    />
+                  )}
                   {dayKey === 'today' && nowMin > M.DAY_START && nowMin < M.DAY_END && <div className="bd-now" style={{ top: M.yOf(nowMin) }} />}
                 </div>
                 <div className="bd-quiet">
-                  {day.loading ? 'Loading the calendar.' : 'Meetings come from your calendars and cannot be moved here. Drop a task or a stack on the grid to block time, drag a block to move it, pull its top or bottom edge to stretch it.'}
+                  {day.loading ? 'Loading the calendar.' : 'Meetings come from your calendars and cannot be moved here. Drop a task or a stack on the grid to block time, drag a block to move it, pull its top or bottom edge to stretch it. Double-click an empty time to add something there.'}
                 </div>
               </>
             )}
@@ -1059,6 +1109,12 @@ export default function Board() {
               />
             ))}
           </div>
+          <AddLine
+            placeholder={openNode.group ? `Add a task to ${openNode.name}` : 'Add a task to group with this one'}
+            onAdd={(v) =>
+              addReminder(v, date, undefined, taskList(openNode.items).every((t) => t.pillar === 'arrow') ? 'work' : null, openNode.id)
+            }
+          />
           {related.map(({ p, free }) => (
             <div key={p.id} className="bd-related">
               <span className="bd-mono">Possibly related in Course+, {p.name}</span>
