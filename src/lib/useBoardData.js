@@ -96,8 +96,9 @@ export function useBoardReminders() {
     if (action !== 'create' && !sourceId) return
     const row = { action, payload: payload ?? {} }
     if (sourceId) row.source_id = sourceId
-    const { error } = await supabase.from(ACTIONS).insert(row)
+    const { data, error } = await supabase.from(ACTIONS).insert(row).select('id')
     if (error) console.error(`today_reminder_actions ${action}`, error)
+    return data?.[0]?.id ?? null
   }, [])
 
   // Tick or untick. Flips the row AND queues the Apple write; without the
@@ -131,13 +132,28 @@ export function useBoardReminders() {
   // Only Apple can create a reminder, so this queues the request. The row
   // shows up in `rows` after the Mac agent's next run.
   const create = useCallback(
-    async (title, dueISO) => {
-      await queue('create', null, { title, due: dueISO })
-    },
+    async (title, dueISO) => queue('create', null, { title, due: dueISO }),
     [queue]
   )
 
-  return { rows, loading, error, reload: load, setCompleted, setDue, create }
+  // Pull back a "create" the Mac agent has not applied yet. Returns false when
+  // it is too late (the reminder already exists in Apple) or nothing was
+  // queued. The status filter is what makes this safe: an applied action is
+  // left alone.
+  const cancelCreate = useCallback(async (actionId) => {
+    if (!actionId) return false
+    const { data, error } = await supabase
+      .from(ACTIONS)
+      .delete()
+      .eq('id', actionId)
+      .eq('action', 'create')
+      .eq('status', 'pending')
+      .select('id')
+    if (error) console.error('today_reminder_actions cancel', error)
+    return !error && (data ?? []).length > 0
+  }, [])
+
+  return { rows, loading, error, reload: load, setCompleted, setDue, create, cancelCreate }
 }
 
 // ─────────── Course+ ───────────
@@ -164,6 +180,13 @@ export async function createCourseTask(projectId, label) {
     return null
   }
   return id
+}
+
+// Only ever called to undo createCourseTask, with the id that call returned.
+export async function deleteCourseTask(taskId) {
+  const { error } = await supabase.from('cp_tasks').delete().eq('id', taskId)
+  if (error) console.error('cp_tasks delete', error)
+  return !error
 }
 
 // ─────────── one day of blocks ───────────

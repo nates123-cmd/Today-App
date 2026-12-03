@@ -13,7 +13,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { usePillars } from '../lib/usePillars.js'
-import { useBoardReminders, useBoardDay, setCourseTaskDone, createCourseTask } from '../lib/useBoardData.js'
+import { useBoardReminders, useBoardDay, setCourseTaskDone, createCourseTask, deleteCourseTask } from '../lib/useBoardData.js'
 import { todayISO, tomorrowISO, isoDate, addDays, isPlanningTomorrow } from '../lib/day.js'
 import { daysFromToday } from '../lib/surfaceActions.js'
 import * as M from '../lib/boardModel.js'
@@ -259,18 +259,72 @@ export default function Board() {
   const nodes = M.dayNodes(layout, date)
   const tableWidth = () => tableRef.current?.clientWidth || 700
 
+  // ─────────── undo ───────────
+  //
+  // Every action the Board takes records a step: the layout as it was, plus a
+  // function for each change it sent somewhere else (a due date, a tick, a
+  // block). Cmd+Z pops the last step, puts the layout back and runs those
+  // functions newest first.
+  //
+  // One gesture is one step even when it calls several helpers (pushing a
+  // group moves it off the board AND changes due dates). `begin` hands back the
+  // step already open in this tick, and helpers that run after an `await` are
+  // passed the step explicitly.
+  const undoStack = useRef([])
+  const openStep = useRef(null)
+  const layoutNow = useRef(layout)
+  useEffect(() => {
+    layoutNow.current = layout
+  })
+
+  const begin = (label) => {
+    if (openStep.current) return openStep.current
+    const step = { label, layout: layoutNow.current, extras: [] }
+    undoStack.current.push(step)
+    if (undoStack.current.length > 60) undoStack.current.shift()
+    openStep.current = step
+    setTimeout(() => {
+      if (openStep.current === step) openStep.current = null
+    }, 0)
+    return step
+  }
+  // A step nobody will ever undo: used when an undo replays an action.
+  const noStep = () => ({ extras: [] })
+
+  const undo = async () => {
+    const step = undoStack.current.pop()
+    if (!step) return say('Nothing to undo.')
+    setLayout(step.layout)
+    let note = null
+    for (const fn of [...step.extras].reverse()) {
+      try {
+        note = (await fn()) || note
+      } catch (err) {
+        console.error('undo', err)
+        note = 'Part of that could not be undone. Check your connection.'
+      }
+    }
+    say(note || `Undid: ${step.label}.`)
+  }
+
   // ─────────── actions ───────────
 
   // Dragging a reminder onto a day is a decision about when to do it, so its
   // due date follows. An overdue reminder laid out for today is left alone:
   // it is already on today's list and its original date is information.
-  const reschedule = (keys, dKey) => {
+  const reschedule = (keys, dKey, step) => {
     const target = dKey === 'today' ? today : tomorrow
     for (const key of keys) {
       const t = tasks.get(key)
       if (t?.src !== 'rem') continue
-      if (dKey === 'today' ? t.due > today : t.due !== tomorrow) rem.setDue(t.row, target)
+      if (dKey === 'today' ? t.due > today : t.due !== tomorrow) setDueWithUndo(t.row, target, step)
     }
+  }
+
+  const setDueWithUndo = (row, target, step) => {
+    if (row.dueDate === target) return
+    rem.setDue(row, target)
+    step.extras.push(() => rem.setDue({ ...row, dueDate: target }, row.dueDate))
   }
 
   const usable = (keys) => keys.filter((k) => tasks.has(k) && !tasks.get(k).done)
@@ -279,7 +333,8 @@ export default function Board() {
   const place = (keys, pos, opts = {}) => {
     const ks = usable(keys).filter((k) => where.get(k)?.type !== 'block')
     if (!ks.length) return say('Already on the board.')
-    reschedule(ks, dayKey)
+    const step = begin('put on the board')
+    reschedule(ks, dayKey, step)
     setLayout((prev) =>
       M.placeNode(prev, date, ks, pos ?? M.freeSpot(M.dayNodes(prev, date), tableWidth()), {
         group: opts.group,
@@ -291,7 +346,8 @@ export default function Board() {
   const absorbInto = (targetId, keys) => {
     const ks = usable(keys)
     if (!ks.length) return
-    reschedule(ks, dayKey)
+    const step = begin('stack')
+    reschedule(ks, dayKey, step)
     const target = nodes.find((n) => n.id === targetId)
     const res = M.absorb(layout, date, targetId, ks, M.groupName(taskList([...(target?.items ?? []), ...ks])))
     setLayout(res.layout)
@@ -302,6 +358,7 @@ export default function Board() {
     }
   }
 
+  // No step of its own: always part of a larger action.
   const offBoard = (keys) => {
     // The inside view is left alone on purpose. It closes by itself when its
     // group is gone, and it has to stay open while he drags tasks out of it one
@@ -309,15 +366,27 @@ export default function Board() {
     setLayout((prev) => M.removeKeys(M.removeKeys(prev, today, keys), tomorrow, keys))
   }
 
-  const push = (keys, whenId) => {
+  const takeOff = (keys) => {
+    begin('take off the board')
+    offBoard(keys)
+  }
+
+  // A change made straight to the layout (move, rename, ungroup, reorder).
+  const layoutStep = (label, fn) => {
+    begin(label)
+    setLayout(fn)
+  }
+
+  const push = (keys, whenId, step) => {
     const dates = M.pushDates()
     const target = dates[whenId]
     const label = { today: 'today', tom: 'tomorrow', weekend: 'the weekend', next: 'next week' }[whenId]
+    const s = step ?? begin(`push to ${label}`)
     let moved = 0
     let waiting = 0
     for (const key of keys) {
       const t = tasks.get(key)
-      if (t?.src === 'rem') { rem.setDue(t.row, target); moved++ }
+      if (t?.src === 'rem') { setDueWithUndo(t.row, target, s); moved++ }
       else if (t?.src === 'pending') waiting++
     }
     offBoard(keys.filter((k) => tasks.get(k)?.src !== 'pending'))
@@ -340,11 +409,13 @@ export default function Board() {
   const toCalendar = async (keys, y, opts = {}) => {
     const ks = usable(keys)
     if (!ks.length) return
+    const step = begin('block time')
+    const d = day
     const ts = taskList(ks)
     const isGroup = !!opts.group || ks.length > 1
     const dur = M.defaultDuration(ks.length, isGroup)
     const start = M.startFromY(y, dur)
-    const res = await day.createBlock({
+    const res = await d.createBlock({
       title: isGroup ? opts.name || M.groupName(ts) : ts[0].title,
       pillar: M.blockPillar(ts),
       start,
@@ -352,8 +423,9 @@ export default function Board() {
       entries: entriesFor(ks),
     })
     if (!res) return say('Could not save the block. Nothing was changed.')
+    step.extras.push(() => d.deleteBlock(res.id))
     linkItems(ks, res.items)
-    reschedule(ks, dayKey)
+    reschedule(ks, dayKey, step)
     offBoard(ks)
     say(`Blocked ${M.fmtTime(start)} to ${M.fmtTime(start + dur)}.`)
   }
@@ -361,58 +433,82 @@ export default function Board() {
   const intoBlock = async (blockId, keys) => {
     const ks = usable(keys)
     if (!ks.length) return
-    const added = await day.addItems(blockId, entriesFor(ks))
+    const step = begin('add to the block')
+    const d = day
+    const added = await d.addItems(blockId, entriesFor(ks))
     if (!added.length) return say('Could not add to the block. Nothing was changed.')
+    step.extras.push(() => d.removeItems(added.map((it) => it.id)))
     linkItems(ks, added)
-    reschedule(ks, dayKey)
+    reschedule(ks, dayKey, step)
     offBoard(ks)
     setOpen({ type: 'block', id: blockId })
   }
 
-  // Take a block's tasks back off the calendar. Only tasks that came from
-  // Reminders or Course+ can return; steps typed into the block stay in it.
-  // One task dragged out of a calendar block's inside view. It leaves the block
-  // first, then goes wherever it was dropped. Only tasks that came from
-  // Reminders or Course+ can leave; a step typed into the block has nowhere to go.
   // A row dropped on another row of the same inside view: change the order.
   // In a group that is layout only. In a calendar block it is the checklist
   // order the phone shows too.
   const reorder = (kind, id, targetId, after) => {
     if (kind === 'item') {
-      if (openNode) setLayout((prev) => M.reorderInNode(prev, date, openNode.id, id, targetId, after))
+      if (openNode) layoutStep('reorder', (prev) => M.reorderInNode(prev, date, openNode.id, id, targetId, after))
       return
     }
     if (!openBlock) return
-    const ids = (day.itemsByBlock.get(openBlock.id) ?? []).map((it) => it.id)
+    const d = day
+    const ids = (d.itemsByBlock.get(openBlock.id) ?? []).map((it) => it.id)
     const next = M.moveInList(ids, id, targetId, after)
-    if (next !== ids) day.reorderItems(next)
+    if (next === ids) return
+    begin('reorder').extras.push(() => d.reorderItems(ids))
+    d.reorderItems(next)
   }
 
+  // One task dragged out of a calendar block's inside view. It leaves the block
+  // first, then goes wherever it was dropped. Only tasks that came from
+  // Reminders or Course+ can leave; a step typed into the block has nowhere to go.
   const moveBlockItem = async (itemId, target, targetId, pos) => {
-    const item = day.items.find((it) => it.id === itemId)
+    const d = day
+    const item = d.items.find((it) => it.id === itemId)
     const key = item && itemKey(item)
     if (!key) return
-    await day.removeItems([itemId])
+    const step = begin('take out of the block')
+    await d.removeItems([itemId])
+    step.extras.push(async () => {
+      const added = await d.addItems(item.blockId, [{ label: item.label, cpTaskId: item.cpTaskId }])
+      linkItems([key], added)
+    })
     setLayout((prev) => {
       const links = { ...prev.links }
       delete links[itemId]
       const next = { ...prev, links }
-      if (target === 'table') return M.placeNode(next, date, [key], pos)
+      if (target === 'table') return M.placeNode(next, date, [key], pos ?? M.freeSpot(M.dayNodes(next, date), tableWidth()))
       if (target === 'node') return M.absorb(next, date, targetId, [key], 'New group').layout
       return next
     })
-    if (target === 'when') push([key], targetId)
+    if (target === 'when') push([key], targetId, step)
     else if (target === 'menu') say('Back in the menu.')
   }
 
+  // Take a block's tasks back off the calendar. Only tasks that came from
+  // Reminders or Course+ can return; steps typed into the block stay in it.
   const unblock = async (blockId, mode, arg) => {
-    const items = day.itemsByBlock.get(blockId) ?? []
+    const d = day
+    const items = d.itemsByBlock.get(blockId) ?? []
     const back = items.filter((it) => !it.done && itemKey(it))
     if (!back.length) return say('Nothing in this block came from Reminders or Course+, so it stays on the calendar.')
+    const step = begin('take off the calendar')
     const keys = back.map(itemKey)
-    const block = day.blocks.find((b) => b.id === blockId)
-    if (back.length === items.length) await day.deleteBlock(blockId)
-    else await day.removeItems(back.map((it) => it.id))
+    const entries = back.map((it) => ({ label: it.label, cpTaskId: it.cpTaskId }))
+    const block = d.blocks.find((b) => b.id === blockId)
+    const whole = back.length === items.length
+    if (whole) await d.deleteBlock(blockId)
+    else await d.removeItems(back.map((it) => it.id))
+    step.extras.push(async () => {
+      if (whole && block) {
+        const res = await d.createBlock({ title: block.title, pillar: block.pillar || block.type, start: block.start, dur: block.dur, entries })
+        if (res) linkItems(keys, res.items)
+      } else {
+        linkItems(keys, await d.addItems(blockId, entries))
+      }
+    })
     setLayout((prev) => {
       const links = { ...prev.links }
       for (const it of back) delete links[it.id]
@@ -421,22 +517,50 @@ export default function Board() {
       return M.placeNode(next, date, keys, arg ?? M.freeSpot(M.dayNodes(next, date), tableWidth()), { group: keys.length > 1, name: block?.title })
     })
     setOpen(null)
-    if (mode === 'push') push(keys, arg)
+    if (mode === 'push') push(keys, arg, step)
     else say(mode === 'node' ? 'Back in the open space.' : 'Back in the menu.')
   }
 
-  const tickTask = async (key) => {
+  // Move, stretch or rename a block.
+  const changeBlock = (block, patch, label) => {
+    const d = day
+    const old = { start: block.start, dur: block.dur, title: block.title }
+    begin(label).extras.push(() => d.updateBlock(block.id, old))
+    d.updateBlock(block.id, patch)
+  }
+
+  const removeEmptyBlock = (block) => {
+    const d = day
+    begin('delete the block').extras.push(() =>
+      d.createBlock({ title: block.title, pillar: block.pillar || block.type, start: block.start, dur: block.dur })
+    )
+    d.deleteBlock(block.id)
+    setOpen(null)
+  }
+
+  const addStep = async (blockId, label) => {
+    const d = day
+    const step = begin('add a step')
+    const added = await d.addItems(blockId, [{ label }])
+    if (added.length) step.extras.push(() => d.removeItems(added.map((it) => it.id)))
+  }
+
+  // Ticking is its own inverse, so undoing a tick ticks again. The replay goes
+  // through `live` because by then this render's `tasks` is out of date.
+  const tickTask = async (key, step) => {
     const t = tasks.get(key)
     if (!t) return
     if (t.src === 'pending') return say('That reminder is still syncing to Apple. Try again in a few minutes.')
+    const s = step ?? begin(t.done ? 'reopen' : 'tick')
     // A task sitting in a calendar block is ticked through its block item, so
     // the block's checklist (here and on the phone) agrees with the source.
     const w = where.get(key)
     if (w?.type === 'block') {
       const d = w.day === 'today' ? dayToday : dayTom
       const item = d.items.find((it) => itemKey(it) === key && it.done === t.done)
-      if (item) return tickItem(item, d)
+      if (item) return tickItem(item, w.day, s)
     }
+    s.extras.push(() => live.current.tickTask(key, noStep()))
     if (t.src === 'rem') {
       rem.setCompleted(t.row, !t.done)
       say(t.done ? 'Reopened in Reminders.' : 'Done. Reminders on your phone updates within about five minutes.')
@@ -458,7 +582,14 @@ export default function Board() {
     say(ok ? (next ? 'Done in Course+.' : 'Reopened in Course+.') : 'Course+ did not accept that. Check your connection.')
   }
 
-  const tickItem = async (item, d = day) => {
+  const tickItem = async (item, dk = dayKey, step) => {
+    const d = dk === 'today' ? dayToday : dayTom
+    const s = step ?? begin(item.done ? 'reopen' : 'tick')
+    s.extras.push(() => {
+      const L = live.current
+      const now = L.days[dk].items.find((it) => it.id === item.id)
+      return now ? L.tickItem(now, dk, noStep()) : null
+    })
     const next = await d.toggleItem(item)
     const key = itemKey(item)
     const t = key && tasks.get(key)
@@ -478,7 +609,15 @@ export default function Board() {
   // single task, which makes the pair a group) instead of placing it by position.
   const addReminder = (title, due, pos, dom, intoNode) => {
     const key = `p:${M.newId()}`
-    rem.create(title, due)
+    const step = begin('add')
+    // Apple only creates the reminder on the Mac agent's next run. Until then
+    // the request can still be pulled back, which is what undo does. After
+    // that the reminder is real and has to be dealt with in Reminders.
+    const requested = rem.create(title, due)
+    step.extras.push(async () => {
+      const cancelled = await rem.cancelCreate(await requested)
+      return cancelled ? null : `Taken off the board. "${title}" was already created in Reminders, so tick or delete it there.`
+    })
     setLayout((prev) => {
       let next = { ...prev, pending: [...prev.pending, { key, title, due, at: Date.now() }] }
       if (dom) next = { ...next, doms: { ...next.doms, [key]: dom } }
@@ -494,19 +633,28 @@ export default function Board() {
   // not create a reminder, so it shows on the phone's day grid but not in Apple
   // Reminders. Tasks can be dropped into it afterwards.
   const addBlock = async (title, start) => {
-    const res = await day.createBlock({
+    const d = day
+    const step = begin('add a block')
+    const res = await d.createBlock({
       title,
       pillar: M.guessDom(title, workWords) === 'work' ? 'arrow' : 'life',
       start,
       dur: 30,
     })
     if (!res) return say('Could not save the block. Nothing was changed.')
+    step.extras.push(() => d.deleteBlock(res.id))
     say(`Added ${M.fmtTime(start)} to ${M.fmtTime(start + 30)}. Pull the bottom edge to make it longer.`)
   }
 
   const addCourseTask = async (project, title) => {
+    const step = begin('add to Course+')
     const id = await createCourseTask(project.id, title)
     if (!id) return say('Course+ did not accept that. Check your connection.')
+    // The exact row this just made, and nothing else.
+    step.extras.push(async () => {
+      await deleteCourseTask(id)
+      await course.refresh()
+    })
     await course.refresh()
     say(`Added to ${project.name} in Course+.`)
   }
@@ -515,6 +663,7 @@ export default function Board() {
     const cur = tasks.get(key)?.kind ?? null
     const order = [null, ...M.KINDS]
     const next = order[(order.indexOf(cur) + 1) % order.length]
+    begin('change the kind of work')
     setLayout((prev) => ({ ...prev, kinds: { ...prev.kinds, [key]: next ?? 'none' } }))
   }
 
@@ -559,7 +708,11 @@ export default function Board() {
   // No dependency list: refreshed after every render, so a drop always acts on
   // the data that is on screen.
   useEffect(() => {
-    live.current = { nodes, day, projects, where, tasks, place, absorbInto, offBoard, push, toCalendar, intoBlock, unblock, moveBlockItem, reorder, shownTasks, setLayout, date, tableWidth }
+    live.current = {
+      nodes, day, days: { today: dayToday, tom: dayTom }, projects, where, tasks, date, tableWidth, shownTasks,
+      place, absorbInto, takeOff, push, toCalendar, intoBlock, unblock, moveBlockItem, reorder,
+      changeBlock, layoutStep, tickTask, tickItem, undo,
+    }
   })
 
   useEffect(() => {
@@ -679,7 +832,8 @@ export default function Board() {
         if (r.next && (r.next.start !== r.start || r.next.dur !== r.dur)) {
           suppressClick.current = true
           setTimeout(() => { suppressClick.current = false }, 60)
-          live.current.day.updateBlock(r.id, r.next)
+          const rb = live.current.day.blocks.find((x) => x.id === r.id)
+          if (rb) live.current.changeBlock(rb, r.next, 'stretch the block')
         }
         return
       }
@@ -716,7 +870,10 @@ export default function Board() {
       if (d.kind === 'blk') {
         const b = L.day.blocks.find((x) => x.id === d.id)
         if (!b) return
-        if (t.kind === 'grid' || t.kind === 'blk') L.day.updateBlock(b.id, { start: M.startFromY(gridY(e, d.oy), b.dur) })
+        if (t.kind === 'grid' || t.kind === 'blk') {
+          const start = M.startFromY(gridY(e, d.oy), b.dur)
+          if (start !== b.start) L.changeBlock(b, { start }, 'move the block')
+        }
         else if (t.kind === 'table' || t.kind === 'node') L.unblock(b.id, 'node', tablePos())
         else if (t.kind === 'when') L.unblock(b.id, 'push', t.id)
         else if (t.kind === 'menu') L.unblock(b.id, 'none')
@@ -736,8 +893,11 @@ export default function Board() {
       else if (t.kind === 'blk') L.intoBlock(t.id, keys)
       else if (t.kind === 'grid') L.toCalendar(keys, gridY(e, d.oy), opts)
       else if (t.kind === 'when') L.push(keys, t.id)
-      else if (t.kind === 'menu') { if (srcNode || d.kind === 'item') L.offBoard(keys) }
-      else if (srcNode) L.setLayout((prev) => M.moveNode(prev, L.date, srcNode.id, tablePos()))
+      else if (t.kind === 'menu') { if (srcNode || d.kind === 'item') L.takeOff(keys) }
+      else if (srcNode) {
+        const to = tablePos()
+        L.layoutStep('move', (prev) => M.moveNode(prev, L.date, srcNode.id, to))
+      }
       else L.place(keys, tablePos(), opts)
     }
 
@@ -761,6 +921,14 @@ export default function Board() {
 
   useEffect(() => {
     const onKey = (e) => {
+      // Cmd+Z (Ctrl+Z elsewhere). Inside a text field the key is left alone so
+      // it undoes typing, as it does everywhere else.
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+        if (e.target.matches?.('input, textarea')) return
+        e.preventDefault()
+        live.current.undo?.()
+        return
+      }
       if (e.key !== 'Escape') return
       if (e.target.matches?.('input, textarea')) e.target.blur()
       else setOpen(null)
@@ -872,6 +1040,7 @@ export default function Board() {
           <div className="bd-stats">{planned} planned, {day.blocks.length} {day.blocks.length === 1 ? 'block' : 'blocks'}, {day.meetings.length} {day.meetings.length === 1 ? 'meeting' : 'meetings'}</div>
           <div className="bd-spacer" />
           {loadError && <span className="bd-err">Could not load everything: {loadError}</span>}
+          <button type="button" className="bd-linkbtn" title="Undo the last action (Cmd+Z)" onClick={undo}>Undo</button>
           <a className="bd-linkbtn" href="#">Back to Today</a>
         </header>
 
@@ -1145,14 +1314,17 @@ export default function Board() {
               autoFocus={focusName}
               onFocus={(e) => { if (focusName) { e.target.select(); setFocusName(false) } }}
               onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur() }}
-              onBlur={(e) => setLayout((prev) => M.renameNode(prev, date, openNode.id, e.target.value))}
+              onBlur={(e) => {
+                const v = e.target.value
+                if (v.trim() !== openNode.name) layoutStep('rename', (prev) => M.renameNode(prev, date, openNode.id, v))
+              }}
             />
           )}
           <div className="bd-dacts">
             {openNode.group && (
               <>
                 <button type="button" className="bd-btn" onClick={() => taskList(openNode.items).filter((t) => !t.done).forEach((t) => tickTask(t.key))}>Tick all</button>
-                <button type="button" className="bd-btn" onClick={() => { setLayout((prev) => M.ungroup(prev, date, openNode.id, tableWidth())); setOpen(null) }}>Ungroup</button>
+                <button type="button" className="bd-btn" onClick={() => { layoutStep('ungroup', (prev) => M.ungroup(prev, date, openNode.id, tableWidth())); setOpen(null) }}>Ungroup</button>
               </>
             )}
             {pushTargets.map((p) => (
@@ -1168,7 +1340,7 @@ export default function Board() {
                 title={t.title}
                 done={t.done}
                 onTick={() => tickTask(t.key)}
-                onTakeOut={openNode.group ? () => setLayout((prev) => M.takeOut(prev, date, openNode.id, t.key, tableWidth())) : null}
+                onTakeOut={openNode.group ? () => layoutStep('take out', (prev) => M.takeOut(prev, date, openNode.id, t.key, tableWidth())) : null}
                 {...itemProps(t.key, openNode.group ? openNode.name : null, openNode.items)}
               />
             ))}
@@ -1205,17 +1377,17 @@ export default function Board() {
               defaultValue={openBlock.title}
               aria-label="Block name"
               onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur() }}
-              onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== openBlock.title) day.updateBlock(openBlock.id, { title: v }) }}
+              onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== openBlock.title) changeBlock(openBlock, { title: v }, 'rename the block') }}
             />
             <div className="bd-dacts">
               <span className="bd-mono">Length</span>
               {LENGTHS.map((m) => (
-                <button key={m} type="button" className={`bd-btn${openBlock.dur === m ? ' on' : ''}`} onClick={() => day.updateBlock(openBlock.id, { dur: m, start: Math.min(openBlock.start, M.DAY_END - m) })}>{m} min</button>
+                <button key={m} type="button" className={`bd-btn${openBlock.dur === m ? ' on' : ''}`} onClick={() => changeBlock(openBlock, { dur: m, start: Math.min(openBlock.start, M.DAY_END - m) }, 'change the length')}>{m} min</button>
               ))}
             </div>
             <div className="bd-dacts">
               {keys.length > 0 && <button type="button" className="bd-btn" onClick={() => unblock(openBlock.id, 'node')}>Take off calendar</button>}
-              {its.length === 0 && <button type="button" className="bd-btn" onClick={() => { day.deleteBlock(openBlock.id); setOpen(null) }}>Delete block</button>}
+              {its.length === 0 && <button type="button" className="bd-btn" onClick={() => removeEmptyBlock(openBlock)}>Delete block</button>}
             </div>
             {!its.length && <div className="bd-quiet">Nothing inside yet. Drop tasks or a stack onto this block, or type a step below.</div>}
             <div>
@@ -1232,20 +1404,13 @@ export default function Board() {
                     title={it.label}
                     done={it.done}
                     onTick={() => tickItem(it)}
-                    onTakeOut={key ? async () => {
-                      await day.removeItems([it.id])
-                      setLayout((prev) => {
-                        const links = { ...prev.links }
-                        delete links[it.id]
-                        return M.placeNode({ ...prev, links }, date, [key], M.freeSpot(M.dayNodes(prev, date), tableWidth()))
-                      })
-                    } : null}
+                    onTakeOut={key ? () => moveBlockItem(it.id, 'table') : null}
                     {...linked}
                   />
                 )
               })}
             </div>
-            <AddLine placeholder="Add a step to this block" onAdd={(v) => day.addItems(openBlock.id, [{ label: v }])} />
+            <AddLine placeholder="Add a step to this block" onAdd={(v) => addStep(openBlock.id, v)} />
           </aside>
         )
       })()}
