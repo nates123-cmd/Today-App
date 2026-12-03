@@ -408,6 +408,23 @@ export function reorderInNode(layout, date, nodeId, key, targetKey, after) {
   )
 }
 
+// Split a block's checklist into sections, in the order each section first
+// appears. `sectionOf(item)` names the section (a group's name) or returns null
+// for items that belong to none; those collect under one unnamed section.
+export function blockSections(items, sectionOf) {
+  const order = []
+  const map = new Map()
+  for (const it of items) {
+    const name = sectionOf(it) || ''
+    if (!map.has(name)) {
+      map.set(name, [])
+      order.push(name)
+    }
+    map.get(name).push(it)
+  }
+  return order.map((name) => ({ name, items: map.get(name) }))
+}
+
 export function moveNode(layout, date, id, pos) {
   return withNodes(layout, date, dayNodes(layout, date).map((n) => (n.id === id ? { ...n, x: pos.x, y: pos.y } : n)))
 }

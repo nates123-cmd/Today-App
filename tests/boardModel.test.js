@@ -198,6 +198,12 @@ describe('layout', () => {
     const pend = { ...l, pending: [{ key: 'p:z', title: 'Zed', due: D, at: 1 }] }
     expect(M.dayAreas(M.reconcilePending(pend, [{ id: 'q', title: 'Zed', dueDate: D }]), D)).toHaveLength(1)
   })
+  it('splits a block checklist into sections in first-seen order', () => {
+    const items = [{ id: 1, g: 'Rollout' }, { id: 2, g: 'Launch' }, { id: 3, g: null }, { id: 4, g: 'Rollout' }]
+    const out = M.blockSections(items, (it) => it.g)
+    expect(out.map((x) => [x.name, x.items.map((i) => i.id)])).toEqual([['Rollout', [1, 4]], ['Launch', [2]], ['', [3]]])
+    expect(M.blockSections([], () => 'x')).toEqual([])
+  })
   it('keeps days separate', () => {
     let l = M.placeNode(M.emptyLayout(), D, ['r:1'], pos)
     l = M.placeNode(l, '2026-12-02', ['r:2'], pos)

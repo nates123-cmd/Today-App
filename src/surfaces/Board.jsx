@@ -261,6 +261,25 @@ export default function Board() {
   const nodes = M.dayNodes(layout, date)
   const areas = M.dayAreas(layout, date)
 
+  // A task can sit in the open space AND in a calendar block at the same time:
+  // putting it on the calendar does not take it off the board. These say where
+  // it is on each.
+  const nodeOfKey = new Map()
+  for (const n of nodes) for (const k of n.items) nodeOfKey.set(k, n)
+  const schedOf = new Map() // key -> { start, blockId } for this day's blocks
+  for (const it of day.items) {
+    if (it.done) continue
+    const k = itemKey(it)
+    const b = k && day.blocks.find((x) => x.id === it.blockId)
+    if (b) schedOf.set(k, { start: b.start, blockId: b.id })
+  }
+  // The section a block item belongs under: the name of the group it sits in
+  // on the board. A block made from an area keeps its groups apart this way.
+  const sectionOfItem = (it) => {
+    const n = nodeOfKey.get(itemKey(it))
+    return n?.group ? n.name : null
+  }
+
   // An area is drawn as a box around wherever its groups currently sit. The
   // groups size themselves to their content, so the box is measured from the
   // page after each render rather than guessed.
@@ -429,11 +448,43 @@ export default function Board() {
     setLayout((prev) => ({ ...prev, links: { ...prev.links, ...Object.fromEntries(pairs.map(([id, t]) => [id, t.key])) } }))
   }
 
+  // Tasks already in a calendar block on this day, other than `exceptBlock`.
+  // Dropping them somewhere new on the calendar MOVES them, so a task is never
+  // in two blocks at once.
+  const scheduledItems = (d, ks, exceptBlock) =>
+    d.items.filter((it) => !it.done && it.blockId !== exceptBlock && ks.includes(itemKey(it)))
+
+  // Take those items out of their old blocks. A block left with nothing in it
+  // goes too. Undo puts each one back where it was.
+  const detach = async (d, items, step) => {
+    const byBlock = new Map()
+    for (const it of items) byBlock.set(it.blockId, [...(byBlock.get(it.blockId) ?? []), it])
+    for (const [blockId, moving] of byBlock) {
+      const all = d.itemsByBlock.get(blockId) ?? []
+      const block = d.blocks.find((b) => b.id === blockId)
+      const entries = moving.map((it) => ({ label: it.label, cpTaskId: it.cpTaskId }))
+      const keys = moving.map(itemKey)
+      if (block && all.every((it) => moving.some((m) => m.id === it.id))) {
+        await d.deleteBlock(blockId)
+        step.extras.push(async () => {
+          const res = await d.createBlock({ title: block.title, pillar: block.pillar || block.type, start: block.start, dur: block.dur, entries })
+          if (res) linkItems(keys, res.items)
+        })
+      } else {
+        await d.removeItems(moving.map((it) => it.id))
+        step.extras.push(async () => linkItems(keys, await d.addItems(blockId, entries)))
+      }
+    }
+  }
+
+  // Putting tasks on the calendar leaves them where they are in the open
+  // space; their cards show the time instead.
   const toCalendar = async (keys, y, opts = {}) => {
     const ks = usable(keys)
     if (!ks.length) return
     const step = begin('block time')
     const d = day
+    const moving = scheduledItems(d, ks, null)
     const ts = taskList(ks)
     const isGroup = !!opts.group || ks.length > 1
     const dur = M.defaultDuration(ks.length, isGroup)
@@ -448,22 +499,24 @@ export default function Board() {
     if (!res) return say('Could not save the block. Nothing was changed.')
     step.extras.push(() => d.deleteBlock(res.id))
     linkItems(ks, res.items)
+    await detach(d, moving, step)
     reschedule(ks, dayKey, step)
-    offBoard(ks)
-    say(`Blocked ${M.fmtTime(start)} to ${M.fmtTime(start + dur)}.`)
+    say(`Blocked ${M.fmtTime(start)} to ${M.fmtTime(start + dur)}.${moving.length ? ` Moved ${moving.length} from another block.` : ''}`)
   }
 
   const intoBlock = async (blockId, keys) => {
-    const ks = usable(keys)
-    if (!ks.length) return
-    const step = begin('add to the block')
     const d = day
+    const already = new Set((d.itemsByBlock.get(blockId) ?? []).filter((it) => !it.done).map(itemKey))
+    const ks = usable(keys).filter((k) => !already.has(k))
+    if (!ks.length) return say('Already in that block.')
+    const step = begin('add to the block')
+    const moving = scheduledItems(d, ks, blockId)
     const added = await d.addItems(blockId, entriesFor(ks))
     if (!added.length) return say('Could not add to the block. Nothing was changed.')
     step.extras.push(() => d.removeItems(added.map((it) => it.id)))
     linkItems(ks, added)
+    await detach(d, moving, step)
     reschedule(ks, dayKey, step)
-    offBoard(ks)
     setOpen({ type: 'block', id: blockId })
   }
 
@@ -502,7 +555,10 @@ export default function Board() {
       const links = { ...prev.links }
       delete links[itemId]
       const next = { ...prev, links }
-      if (target === 'table') return M.placeNode(next, date, [key], pos ?? M.freeSpot(M.dayNodes(next, date), tableWidth()))
+      if (target === 'table') {
+        if (M.dayNodes(next, date).some((n) => n.items.includes(key))) return next
+        return M.placeNode(next, date, [key], pos ?? M.freeSpot(M.dayNodes(next, date), tableWidth()))
+      }
       if (target === 'node') return M.absorb(next, date, targetId, [key], 'New group').layout
       return next
     })
@@ -537,7 +593,12 @@ export default function Board() {
       for (const it of back) delete links[it.id]
       const next = { ...prev, links }
       if (mode !== 'node') return next
-      return M.placeNode(next, date, keys, arg ?? M.freeSpot(M.dayNodes(next, date), tableWidth()), { group: keys.length > 1, name: block?.title })
+      // Tasks still sitting in the open space stay in their groups; only the
+      // ones that are not on the board come back as a new card.
+      const onBoard = new Set(M.dayNodes(next, date).flatMap((n) => n.items))
+      const loose = keys.filter((k) => !onBoard.has(k))
+      if (!loose.length) return next
+      return M.placeNode(next, date, loose, arg ?? M.freeSpot(M.dayNodes(next, date), tableWidth()), { group: loose.length > 1, name: block?.title })
     })
     setOpen(null)
     if (mode === 'push') push(keys, arg, step)
@@ -1104,7 +1165,9 @@ export default function Board() {
     const t = tasks.get(key)
     return {
       pillar: t.pillar,
-      source: t.src === 'cp' ? `Course+, ${t.proj}` : t.src === 'pending' ? 'Reminders, syncing' : 'Reminders',
+      source:
+        (t.src === 'cp' ? `Course+, ${t.proj}` : t.src === 'pending' ? 'Reminders, syncing' : 'Reminders') +
+        (schedOf.has(key) ? `, on calendar ${M.fmtTime(schedOf.get(key).start)}` : ''),
       kind: t.kind,
       start: startOf(key),
       canAct: true,
@@ -1309,7 +1372,11 @@ export default function Board() {
                       <>
                         <div className="bd-nhead"><span className="bd-nname">{n.name}</span><span className="bd-ncount">{ts.filter((t) => t.done).length}/{ts.length}</span></div>
                         {ts.slice(0, 4).map((t) => (
-                          <div key={t.key} className={`bd-pv${t.done ? ' done' : ''}`}><Dot pillar={t.pillar} /><span>{t.title}</span></div>
+                          <div key={t.key} className={`bd-pv${t.done ? ' done' : ''}`}>
+                            <Dot pillar={t.pillar} />
+                            {schedOf.has(t.key) && <span className="bd-time">{M.fmtTime(schedOf.get(t.key).start)}</span>}
+                            <span>{t.title}</span>
+                          </div>
                         ))}
                         {ts.length > 4 && <div className="bd-src">and {ts.length - 4} more</div>}
                       </>
@@ -1321,6 +1388,7 @@ export default function Board() {
                           {ts[0].kind && <span className={`bd-kind ${ts[0].kind}`}>{M.KIND_LABEL[ts[0].kind]}</span>}
                           {ts[0].src === 'cp' && <span className="bd-src">{ts[0].proj}</span>}
                           {ts[0].src === 'pending' && <span className="bd-src">syncing</span>}
+                          {schedOf.has(ts[0].key) && <span className="bd-time">{M.fmtTime(schedOf.get(ts[0].key).start)}</span>}
                         </div>
                       </>
                     )}
@@ -1423,6 +1491,10 @@ export default function Board() {
                       >
                         <div className="bd-bhead"><span className="bd-bn">{b.title}</span>{its.length > 0 && <span className="bd-ncount">{its.filter((i) => i.done).length}/{its.length}</span>}</div>
                         {height >= 38 && <span className="bd-src">{M.fmtTime(b.start)} to {M.fmtTime(b.start + b.dur)}</span>}
+                        {height >= 56 && (() => {
+                          const names = M.blockSections(its.filter((i) => !i.done), sectionOfItem).map((x) => x.name).filter(Boolean)
+                          return names.length > 1 ? <span className="bd-bsecs">{names.join(' / ')}</span> : null
+                        })()}
                         <span className="bd-rz top" data-rz="top" data-id={b.id} title="Pull to change the start" />
                         <span className="bd-rz bot" data-rz="bot" data-id={b.id} title="Pull to change the end" />
                       </div>
@@ -1635,26 +1707,33 @@ export default function Board() {
               {its.length === 0 && <button type="button" className="bd-btn" onClick={() => removeEmptyBlock(openBlock)}>Delete block</button>}
             </div>
             {!its.length && <div className="bd-quiet">Nothing inside yet. Drop tasks or a stack onto this block, or type a step below.</div>}
-            <div>
-              {its.map((it) => {
-                const key = itemKey(it)
-                const linked = key ? itemProps(key, openBlock.title, keys) : { pillar: openBlock.pillar, source: 'Typed into this block', canAct: false }
-                return (
-                  <ItemRow
-                    key={it.id}
-                    rowId={it.id}
-                    // Every open row can be dragged to reorder. Only a row that came from
-                    // Reminders or Course+ can also leave the block (see moveBlockItem).
-                    drag={it.done ? null : ['bitem', it.id]}
-                    title={it.label}
-                    done={it.done}
-                    onTick={() => tickItem(it)}
-                    onTakeOut={key ? () => moveBlockItem(it.id, 'table') : null}
-                    {...linked}
-                  />
-                )
-              })}
-            </div>
+            {(() => {
+              const sections = M.blockSections(its, sectionOfItem)
+              const titled = sections.some((x) => x.name)
+              return sections.map((sec) => (
+                <div key={sec.name || '_'} className={titled ? 'bd-bsec' : undefined}>
+                  {titled && <div className="bd-bsechead">{sec.name || 'Other'}</div>}
+                  {sec.items.map((it) => {
+                    const key = itemKey(it)
+                    const linked = key ? itemProps(key, sec.name || openBlock.title, keys) : { pillar: openBlock.pillar, source: 'Typed into this block', canAct: false }
+                    return (
+                      <ItemRow
+                        key={it.id}
+                        rowId={it.id}
+                        // Every open row can be dragged to reorder. Only a row that came from
+                        // Reminders or Course+ can also leave the block (see moveBlockItem).
+                        drag={it.done ? null : ['bitem', it.id]}
+                        title={it.label}
+                        done={it.done}
+                        onTick={() => tickItem(it)}
+                        onTakeOut={key ? () => moveBlockItem(it.id, 'table') : null}
+                        {...linked}
+                      />
+                    )
+                  })}
+                </div>
+              ))
+            })()}
             <AddLine placeholder="Add a step to this block" onAdd={(v) => addStep(openBlock.id, v)} />
           </aside>
         )
