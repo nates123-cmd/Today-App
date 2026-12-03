@@ -11,9 +11,9 @@
 // is spelled out at the top of lib/boardModel.js: tasks and blocks are the
 // same rows the phone uses, and only the open-space layout is new, local state.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { usePillars } from '../lib/usePillars.js'
-import { useBoardReminders, useBoardDay, setCourseTaskDone, createCourseTask } from '../lib/useBoardData.js'
+import { useBoardReminders, useBoardDay, setCourseTaskDone, createCourseTask, deleteCourseTask } from '../lib/useBoardData.js'
 import { todayISO, tomorrowISO, isoDate, addDays, isPlanningTomorrow } from '../lib/day.js'
 import { daysFromToday } from '../lib/surfaceActions.js'
 import * as M from '../lib/boardModel.js'
@@ -69,9 +69,9 @@ function AddLine({ placeholder, onAdd, sub }) {
 // One task as it appears inside a group or a block.
 // `drag`: [kind, id] makes the row draggable out of the inside view, onto a
 // push zone, the open space or another group.
-function ItemRow({ title, done, pillar, source, kind, start, canAct, onTick, onKind, onStart, onCopy, onTakeOut, drag }) {
+function ItemRow({ title, done, pillar, source, kind, start, canAct, onTick, onKind, onStart, onCopy, onTakeOut, drag, rowId }) {
   return (
-    <div className={`bd-item${done ? ' done' : ''}`} {...(drag ? { 'data-drag': drag[0], 'data-id': drag[1] } : {})}>
+    <div className={`bd-item${done ? ' done' : ''}`} data-row={rowId} {...(drag ? { 'data-drag': drag[0], 'data-id': drag[1] } : {})}>
       <button type="button" className="bd-check" aria-pressed={done} aria-label={`Done: ${title}`} onClick={onTick} />
       <div className="bd-ib">
         <div className="bd-itop">
@@ -129,6 +129,8 @@ export default function Board() {
   const [entry, setEntry] = useState('')
   const [entryDom, setEntryDom] = useState(null)
   const [spot, setSpot] = useState(null) // { x, y } for a task typed straight into the open space
+  const [picked, setPicked] = useState(() => new Set()) // node ids caught by the last box-select
+  const [areaRects, setAreaRects] = useState({}) // area id -> the box drawn around its groups
   const [calSpot, setCalSpot] = useState(null) // start minute of a block being typed straight onto the calendar
   const [nowMin, setNowMin] = useState(() => new Date().getHours() * 60 + new Date().getMinutes())
 
@@ -257,20 +259,95 @@ export default function Board() {
   }, [layout, today, tomorrow, todayItems, tomItems, itemKey])
 
   const nodes = M.dayNodes(layout, date)
+  const areas = M.dayAreas(layout, date)
+
+  // An area is drawn as a box around wherever its groups currently sit. The
+  // groups size themselves to their content, so the box is measured from the
+  // page after each render rather than guessed.
+  useLayoutEffect(() => {
+    const table = tableRef.current
+    if (!table) return
+    const next = {}
+    for (const a of areas) {
+      const els = a.nodes.map((id) => table.querySelector(`[data-node="${id}"]`)).filter(Boolean)
+      if (!els.length) continue
+      const left = Math.min(...els.map((el) => el.offsetLeft))
+      const top = Math.min(...els.map((el) => el.offsetTop))
+      const right = Math.max(...els.map((el) => el.offsetLeft + el.offsetWidth))
+      const bottom = Math.max(...els.map((el) => el.offsetTop + el.offsetHeight))
+      const y = Math.max(0, top - 40)
+      next[a.id] = { x: Math.max(0, left - 12), y, w: right - left + 32, h: bottom - y + 20 }
+    }
+    setAreaRects((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
+  })
   const tableWidth = () => tableRef.current?.clientWidth || 700
+
+  // ─────────── undo ───────────
+  //
+  // Every action the Board takes records a step: the layout as it was, plus a
+  // function for each change it sent somewhere else (a due date, a tick, a
+  // block). Cmd+Z pops the last step, puts the layout back and runs those
+  // functions newest first.
+  //
+  // One gesture is one step even when it calls several helpers (pushing a
+  // group moves it off the board AND changes due dates). `begin` hands back the
+  // step already open in this tick, and helpers that run after an `await` are
+  // passed the step explicitly.
+  const undoStack = useRef([])
+  const openStep = useRef(null)
+  const layoutNow = useRef(layout)
+  useEffect(() => {
+    layoutNow.current = layout
+  })
+
+  const begin = (label) => {
+    if (openStep.current) return openStep.current
+    const step = { label, layout: layoutNow.current, extras: [] }
+    undoStack.current.push(step)
+    if (undoStack.current.length > 60) undoStack.current.shift()
+    openStep.current = step
+    setTimeout(() => {
+      if (openStep.current === step) openStep.current = null
+    }, 0)
+    return step
+  }
+  // A step nobody will ever undo: used when an undo replays an action.
+  const noStep = () => ({ extras: [] })
+
+  const undo = async () => {
+    const step = undoStack.current.pop()
+    if (!step) return say('Nothing to undo.')
+    setLayout(step.layout)
+    let note = null
+    for (const fn of [...step.extras].reverse()) {
+      try {
+        note = (await fn()) || note
+      } catch (err) {
+        console.error('undo', err)
+        note = 'Part of that could not be undone. Check your connection.'
+      }
+    }
+    say(note || `Undid: ${step.label}.`)
+  }
 
   // ─────────── actions ───────────
 
   // Dragging a reminder onto a day is a decision about when to do it, so its
   // due date follows. An overdue reminder laid out for today is left alone:
   // it is already on today's list and its original date is information.
-  const reschedule = (keys, dKey) => {
+  const reschedule = (keys, dKey, step) => {
     const target = dKey === 'today' ? today : tomorrow
     for (const key of keys) {
       const t = tasks.get(key)
       if (t?.src !== 'rem') continue
-      if (dKey === 'today' ? t.due > today : t.due !== tomorrow) rem.setDue(t.row, target)
+      if (dKey === 'today' ? t.due > today : t.due !== tomorrow) setDueWithUndo(t.row, target, step)
     }
+  }
+
+  const setDueWithUndo = (row, target, step) => {
+    if (row.dueDate === target) return
+    rem.setDue(row, target)
+    step.extras.push(() => rem.setDue({ ...row, dueDate: target }, row.dueDate))
   }
 
   const usable = (keys) => keys.filter((k) => tasks.has(k) && !tasks.get(k).done)
@@ -279,7 +356,8 @@ export default function Board() {
   const place = (keys, pos, opts = {}) => {
     const ks = usable(keys).filter((k) => where.get(k)?.type !== 'block')
     if (!ks.length) return say('Already on the board.')
-    reschedule(ks, dayKey)
+    const step = begin('put on the board')
+    reschedule(ks, dayKey, step)
     setLayout((prev) =>
       M.placeNode(prev, date, ks, pos ?? M.freeSpot(M.dayNodes(prev, date), tableWidth()), {
         group: opts.group,
@@ -291,7 +369,8 @@ export default function Board() {
   const absorbInto = (targetId, keys) => {
     const ks = usable(keys)
     if (!ks.length) return
-    reschedule(ks, dayKey)
+    const step = begin('stack')
+    reschedule(ks, dayKey, step)
     const target = nodes.find((n) => n.id === targetId)
     const res = M.absorb(layout, date, targetId, ks, M.groupName(taskList([...(target?.items ?? []), ...ks])))
     setLayout(res.layout)
@@ -302,6 +381,7 @@ export default function Board() {
     }
   }
 
+  // No step of its own: always part of a larger action.
   const offBoard = (keys) => {
     // The inside view is left alone on purpose. It closes by itself when its
     // group is gone, and it has to stay open while he drags tasks out of it one
@@ -309,15 +389,27 @@ export default function Board() {
     setLayout((prev) => M.removeKeys(M.removeKeys(prev, today, keys), tomorrow, keys))
   }
 
-  const push = (keys, whenId) => {
+  const takeOff = (keys) => {
+    begin('take off the board')
+    offBoard(keys)
+  }
+
+  // A change made straight to the layout (move, rename, ungroup, reorder).
+  const layoutStep = (label, fn) => {
+    begin(label)
+    setLayout(fn)
+  }
+
+  const push = (keys, whenId, step) => {
     const dates = M.pushDates()
     const target = dates[whenId]
     const label = { today: 'today', tom: 'tomorrow', weekend: 'the weekend', next: 'next week' }[whenId]
+    const s = step ?? begin(`push to ${label}`)
     let moved = 0
     let waiting = 0
     for (const key of keys) {
       const t = tasks.get(key)
-      if (t?.src === 'rem') { rem.setDue(t.row, target); moved++ }
+      if (t?.src === 'rem') { setDueWithUndo(t.row, target, s); moved++ }
       else if (t?.src === 'pending') waiting++
     }
     offBoard(keys.filter((k) => tasks.get(k)?.src !== 'pending'))
@@ -340,11 +432,13 @@ export default function Board() {
   const toCalendar = async (keys, y, opts = {}) => {
     const ks = usable(keys)
     if (!ks.length) return
+    const step = begin('block time')
+    const d = day
     const ts = taskList(ks)
     const isGroup = !!opts.group || ks.length > 1
     const dur = M.defaultDuration(ks.length, isGroup)
     const start = M.startFromY(y, dur)
-    const res = await day.createBlock({
+    const res = await d.createBlock({
       title: isGroup ? opts.name || M.groupName(ts) : ts[0].title,
       pillar: M.blockPillar(ts),
       start,
@@ -352,8 +446,9 @@ export default function Board() {
       entries: entriesFor(ks),
     })
     if (!res) return say('Could not save the block. Nothing was changed.')
+    step.extras.push(() => d.deleteBlock(res.id))
     linkItems(ks, res.items)
-    reschedule(ks, dayKey)
+    reschedule(ks, dayKey, step)
     offBoard(ks)
     say(`Blocked ${M.fmtTime(start)} to ${M.fmtTime(start + dur)}.`)
   }
@@ -361,44 +456,82 @@ export default function Board() {
   const intoBlock = async (blockId, keys) => {
     const ks = usable(keys)
     if (!ks.length) return
-    const added = await day.addItems(blockId, entriesFor(ks))
+    const step = begin('add to the block')
+    const d = day
+    const added = await d.addItems(blockId, entriesFor(ks))
     if (!added.length) return say('Could not add to the block. Nothing was changed.')
+    step.extras.push(() => d.removeItems(added.map((it) => it.id)))
     linkItems(ks, added)
-    reschedule(ks, dayKey)
+    reschedule(ks, dayKey, step)
     offBoard(ks)
     setOpen({ type: 'block', id: blockId })
   }
 
-  // Take a block's tasks back off the calendar. Only tasks that came from
-  // Reminders or Course+ can return; steps typed into the block stay in it.
+  // A row dropped on another row of the same inside view: change the order.
+  // In a group that is layout only. In a calendar block it is the checklist
+  // order the phone shows too.
+  const reorder = (kind, id, targetId, after) => {
+    if (kind === 'item') {
+      if (openNode) layoutStep('reorder', (prev) => M.reorderInNode(prev, date, openNode.id, id, targetId, after))
+      return
+    }
+    if (!openBlock) return
+    const d = day
+    const ids = (d.itemsByBlock.get(openBlock.id) ?? []).map((it) => it.id)
+    const next = M.moveInList(ids, id, targetId, after)
+    if (next === ids) return
+    begin('reorder').extras.push(() => d.reorderItems(ids))
+    d.reorderItems(next)
+  }
+
   // One task dragged out of a calendar block's inside view. It leaves the block
   // first, then goes wherever it was dropped. Only tasks that came from
   // Reminders or Course+ can leave; a step typed into the block has nowhere to go.
   const moveBlockItem = async (itemId, target, targetId, pos) => {
-    const item = day.items.find((it) => it.id === itemId)
+    const d = day
+    const item = d.items.find((it) => it.id === itemId)
     const key = item && itemKey(item)
     if (!key) return
-    await day.removeItems([itemId])
+    const step = begin('take out of the block')
+    await d.removeItems([itemId])
+    step.extras.push(async () => {
+      const added = await d.addItems(item.blockId, [{ label: item.label, cpTaskId: item.cpTaskId }])
+      linkItems([key], added)
+    })
     setLayout((prev) => {
       const links = { ...prev.links }
       delete links[itemId]
       const next = { ...prev, links }
-      if (target === 'table') return M.placeNode(next, date, [key], pos)
+      if (target === 'table') return M.placeNode(next, date, [key], pos ?? M.freeSpot(M.dayNodes(next, date), tableWidth()))
       if (target === 'node') return M.absorb(next, date, targetId, [key], 'New group').layout
       return next
     })
-    if (target === 'when') push([key], targetId)
+    if (target === 'when') push([key], targetId, step)
     else if (target === 'menu') say('Back in the menu.')
   }
 
+  // Take a block's tasks back off the calendar. Only tasks that came from
+  // Reminders or Course+ can return; steps typed into the block stay in it.
   const unblock = async (blockId, mode, arg) => {
-    const items = day.itemsByBlock.get(blockId) ?? []
+    const d = day
+    const items = d.itemsByBlock.get(blockId) ?? []
     const back = items.filter((it) => !it.done && itemKey(it))
     if (!back.length) return say('Nothing in this block came from Reminders or Course+, so it stays on the calendar.')
+    const step = begin('take off the calendar')
     const keys = back.map(itemKey)
-    const block = day.blocks.find((b) => b.id === blockId)
-    if (back.length === items.length) await day.deleteBlock(blockId)
-    else await day.removeItems(back.map((it) => it.id))
+    const entries = back.map((it) => ({ label: it.label, cpTaskId: it.cpTaskId }))
+    const block = d.blocks.find((b) => b.id === blockId)
+    const whole = back.length === items.length
+    if (whole) await d.deleteBlock(blockId)
+    else await d.removeItems(back.map((it) => it.id))
+    step.extras.push(async () => {
+      if (whole && block) {
+        const res = await d.createBlock({ title: block.title, pillar: block.pillar || block.type, start: block.start, dur: block.dur, entries })
+        if (res) linkItems(keys, res.items)
+      } else {
+        linkItems(keys, await d.addItems(blockId, entries))
+      }
+    })
     setLayout((prev) => {
       const links = { ...prev.links }
       for (const it of back) delete links[it.id]
@@ -407,22 +540,71 @@ export default function Board() {
       return M.placeNode(next, date, keys, arg ?? M.freeSpot(M.dayNodes(next, date), tableWidth()), { group: keys.length > 1, name: block?.title })
     })
     setOpen(null)
-    if (mode === 'push') push(keys, arg)
+    if (mode === 'push') push(keys, arg, step)
     else say(mode === 'node' ? 'Back in the open space.' : 'Back in the menu.')
   }
 
-  const tickTask = async (key) => {
+  // The groups caught by a box-select become one named area.
+  const groupPicked = (name) => {
+    if (!picked.size) return
+    layoutStep('group into an area', (prev) => M.makeArea(prev, date, [...picked], name))
+    setPicked(new Set())
+  }
+
+  const areaKeys = (area) => area.nodes.flatMap((id) => nodes.find((n) => n.id === id)?.items ?? [])
+
+  // Hide a calendar event from this day's plan. The event itself is not
+  // touched: Today does not own calendar rows and the sync would bring a
+  // deleted one straight back, so this is the same per-device "remove" the
+  // phone app uses.
+  const removeMeeting = (m) => {
+    const d = day
+    begin('remove the event').extras.push(() => d.restoreMeeting(m))
+    d.dismissMeeting(m)
+    setOpen(null)
+    say('Removed from this day. Cmd+Z brings it back.')
+  }
+
+  // Move, stretch or rename a block.
+  const changeBlock = (block, patch, label) => {
+    const d = day
+    const old = { start: block.start, dur: block.dur, title: block.title }
+    begin(label).extras.push(() => d.updateBlock(block.id, old))
+    d.updateBlock(block.id, patch)
+  }
+
+  const removeEmptyBlock = (block) => {
+    const d = day
+    begin('delete the block').extras.push(() =>
+      d.createBlock({ title: block.title, pillar: block.pillar || block.type, start: block.start, dur: block.dur })
+    )
+    d.deleteBlock(block.id)
+    setOpen(null)
+  }
+
+  const addStep = async (blockId, label) => {
+    const d = day
+    const step = begin('add a step')
+    const added = await d.addItems(blockId, [{ label }])
+    if (added.length) step.extras.push(() => d.removeItems(added.map((it) => it.id)))
+  }
+
+  // Ticking is its own inverse, so undoing a tick ticks again. The replay goes
+  // through `live` because by then this render's `tasks` is out of date.
+  const tickTask = async (key, step) => {
     const t = tasks.get(key)
     if (!t) return
     if (t.src === 'pending') return say('That reminder is still syncing to Apple. Try again in a few minutes.')
+    const s = step ?? begin(t.done ? 'reopen' : 'tick')
     // A task sitting in a calendar block is ticked through its block item, so
     // the block's checklist (here and on the phone) agrees with the source.
     const w = where.get(key)
     if (w?.type === 'block') {
       const d = w.day === 'today' ? dayToday : dayTom
       const item = d.items.find((it) => itemKey(it) === key && it.done === t.done)
-      if (item) return tickItem(item, d)
+      if (item) return tickItem(item, w.day, s)
     }
+    s.extras.push(() => live.current.tickTask(key, noStep()))
     if (t.src === 'rem') {
       rem.setCompleted(t.row, !t.done)
       say(t.done ? 'Reopened in Reminders.' : 'Done. Reminders on your phone updates within about five minutes.')
@@ -444,7 +626,14 @@ export default function Board() {
     say(ok ? (next ? 'Done in Course+.' : 'Reopened in Course+.') : 'Course+ did not accept that. Check your connection.')
   }
 
-  const tickItem = async (item, d = day) => {
+  const tickItem = async (item, dk = dayKey, step) => {
+    const d = dk === 'today' ? dayToday : dayTom
+    const s = step ?? begin(item.done ? 'reopen' : 'tick')
+    s.extras.push(() => {
+      const L = live.current
+      const now = L.days[dk].items.find((it) => it.id === item.id)
+      return now ? L.tickItem(now, dk, noStep()) : null
+    })
     const next = await d.toggleItem(item)
     const key = itemKey(item)
     const t = key && tasks.get(key)
@@ -464,7 +653,15 @@ export default function Board() {
   // single task, which makes the pair a group) instead of placing it by position.
   const addReminder = (title, due, pos, dom, intoNode) => {
     const key = `p:${M.newId()}`
-    rem.create(title, due)
+    const step = begin('add')
+    // Apple only creates the reminder on the Mac agent's next run. Until then
+    // the request can still be pulled back, which is what undo does. After
+    // that the reminder is real and has to be dealt with in Reminders.
+    const requested = rem.create(title, due)
+    step.extras.push(async () => {
+      const cancelled = await rem.cancelCreate(await requested)
+      return cancelled ? null : `Taken off the board. "${title}" was already created in Reminders, so tick or delete it there.`
+    })
     setLayout((prev) => {
       let next = { ...prev, pending: [...prev.pending, { key, title, due, at: Date.now() }] }
       if (dom) next = { ...next, doms: { ...next.doms, [key]: dom } }
@@ -480,19 +677,28 @@ export default function Board() {
   // not create a reminder, so it shows on the phone's day grid but not in Apple
   // Reminders. Tasks can be dropped into it afterwards.
   const addBlock = async (title, start) => {
-    const res = await day.createBlock({
+    const d = day
+    const step = begin('add a block')
+    const res = await d.createBlock({
       title,
       pillar: M.guessDom(title, workWords) === 'work' ? 'arrow' : 'life',
       start,
       dur: 30,
     })
     if (!res) return say('Could not save the block. Nothing was changed.')
+    step.extras.push(() => d.deleteBlock(res.id))
     say(`Added ${M.fmtTime(start)} to ${M.fmtTime(start + 30)}. Pull the bottom edge to make it longer.`)
   }
 
   const addCourseTask = async (project, title) => {
+    const step = begin('add to Course+')
     const id = await createCourseTask(project.id, title)
     if (!id) return say('Course+ did not accept that. Check your connection.')
+    // The exact row this just made, and nothing else.
+    step.extras.push(async () => {
+      await deleteCourseTask(id)
+      await course.refresh()
+    })
     await course.refresh()
     say(`Added to ${project.name} in Course+.`)
   }
@@ -501,6 +707,7 @@ export default function Board() {
     const cur = tasks.get(key)?.kind ?? null
     const order = [null, ...M.KINDS]
     const next = order[(order.indexOf(cur) + 1) % order.length]
+    begin('change the kind of work')
     setLayout((prev) => ({ ...prev, kinds: { ...prev.kinds, [key]: next ?? 'none' } }))
   }
 
@@ -545,16 +752,22 @@ export default function Board() {
   // No dependency list: refreshed after every render, so a drop always acts on
   // the data that is on screen.
   useEffect(() => {
-    live.current = { nodes, day, projects, where, tasks, place, absorbInto, offBoard, push, toCalendar, intoBlock, unblock, moveBlockItem, shownTasks, setLayout, date, tableWidth }
+    live.current = {
+      nodes, day, days: { today: dayToday, tom: dayTom }, projects, where, tasks, date, tableWidth, shownTasks,
+      place, absorbInto, takeOff, push, toCalendar, intoBlock, unblock, moveBlockItem, reorder,
+      changeBlock, layoutStep, tickTask, tickItem, undo, areas, setPicked,
+    }
   })
 
   useEffect(() => {
     let drag = null
     let ghost = null
     let rz = null
+    let mq = null // a box being dragged out on the open space
     const wide = () => !window.matchMedia('(max-width: 820px)').matches
     const clearOver = () => {
       document.querySelectorAll('.bd-over').forEach((n) => n.classList.remove('bd-over'))
+      document.querySelectorAll('.bd-ins-before, .bd-ins-after').forEach((n) => n.classList.remove('bd-ins-before', 'bd-ins-after'))
       document.querySelectorAll('.bd-dropline').forEach((n) => n.remove())
     }
     const dropline = (min, text) => {
@@ -569,8 +782,14 @@ export default function Board() {
     const targetAt = (x, y) => {
       const el = document.elementFromPoint(x, y)
       if (!el?.closest) return null
+      // A row dragged within its own inside view is being reordered.
+      if (drag.kind === 'item' || drag.kind === 'bitem') {
+        const row = el.closest('.bd-item[data-row]')
+        if (row) return row.dataset.row === drag.id ? null : { kind: 'row', el: row, id: row.dataset.row }
+        if (el.closest('.bd-drawer')) return { kind: 'rowend', el: null }
+      }
       const node = el.closest('[data-node]')
-      if (node && !(drag.kind === 'node' && node.dataset.node === drag.id)) return { kind: 'node', el: node, id: node.dataset.node }
+      if (node && drag.kind !== 'area' && !(drag.kind === 'node' && node.dataset.node === drag.id)) return { kind: 'node', el: node, id: node.dataset.node }
       const blk = el.closest('[data-blk]')
       if (blk && !(drag.kind === 'blk' && blk.dataset.blk === drag.id)) return { kind: 'blk', el: blk, id: blk.dataset.blk }
       const grid = el.closest('.bd-grid')
@@ -588,6 +807,13 @@ export default function Board() {
     const down = (e) => {
       if (e.button !== 0 || !wide()) return
       if (e.target.closest('button, input, textarea, a')) return
+      // Pressing on empty open space starts a box-select. It only becomes one
+      // if the pointer then moves, so a click or a double-click still means
+      // what it always did.
+      if (e.target === tableRef.current) {
+        mq = { sx: e.clientX, sy: e.clientY, el: null }
+        return
+      }
       const handle = e.target.closest('[data-rz]')
       if (handle) {
         const b = live.current.day.blocks.find((x) => x.id === handle.dataset.id)
@@ -604,6 +830,33 @@ export default function Board() {
     }
 
     const move = (e) => {
+      if (mq) {
+        if (!mq.el) {
+          if (Math.abs(e.clientX - mq.sx) + Math.abs(e.clientY - mq.sy) < 6) return
+          mq.el = document.createElement('div')
+          mq.el.className = 'bd-marquee'
+          tableRef.current.appendChild(mq.el)
+        }
+        e.preventDefault()
+        const tr = tableRef.current.getBoundingClientRect()
+        const box = {
+          left: Math.max(Math.min(mq.sx, e.clientX), tr.left),
+          top: Math.max(Math.min(mq.sy, e.clientY), tr.top),
+          right: Math.min(Math.max(mq.sx, e.clientX), tr.right),
+          bottom: Math.min(Math.max(mq.sy, e.clientY), tr.bottom),
+        }
+        Object.assign(mq.el.style, {
+          left: `${box.left - tr.left}px`,
+          top: `${box.top - tr.top}px`,
+          width: `${Math.max(box.right - box.left, 0)}px`,
+          height: `${Math.max(box.bottom - box.top, 0)}px`,
+        })
+        tableRef.current.querySelectorAll('[data-node]').forEach((n) => {
+          const r = n.getBoundingClientRect()
+          n.classList.toggle('bd-picking', r.left < box.right && r.right > box.left && r.top < box.bottom && r.bottom > box.top)
+        })
+        return
+      }
       if (rz) {
         e.preventDefault()
         const delta = ((e.clientY - rz.sy) / M.HOUR_PX) * 60
@@ -635,6 +888,12 @@ export default function Board() {
       const t = targetAt(e.clientX, e.clientY)
       clearOver()
       if (!t) return
+      if (t.kind === 'row') {
+        const r = t.el.getBoundingClientRect()
+        t.el.classList.add(e.clientY > r.top + r.height / 2 ? 'bd-ins-after' : 'bd-ins-before')
+        return
+      }
+      if (t.kind === 'rowend') return
       if (!(t.kind === 'menu' && (drag.kind === 'mtask' || drag.kind === 'mproj'))) t.el.classList.add('bd-over')
       if (t.kind === 'grid' || (t.kind === 'blk' && drag.kind === 'blk')) {
         const b = drag.kind === 'blk' ? live.current.day.blocks.find((x) => x.id === drag.id) : null
@@ -644,6 +903,18 @@ export default function Board() {
     }
 
     const up = (e, cancelled) => {
+      if (mq) {
+        const m = mq
+        mq = null
+        if (!m.el) return
+        const ids = [...tableRef.current.querySelectorAll('.bd-picking')].map((n) => n.dataset.node)
+        tableRef.current.querySelectorAll('.bd-picking').forEach((n) => n.classList.remove('bd-picking'))
+        m.el.remove()
+        suppressClick.current = true
+        setTimeout(() => { suppressClick.current = false }, 60)
+        live.current.setPicked(new Set(cancelled ? [] : ids))
+        return
+      }
       if (rz) {
         const r = rz
         rz = null
@@ -652,7 +923,8 @@ export default function Board() {
         if (r.next && (r.next.start !== r.start || r.next.dur !== r.dur)) {
           suppressClick.current = true
           setTimeout(() => { suppressClick.current = false }, 60)
-          live.current.day.updateBlock(r.id, r.next)
+          const rb = live.current.day.blocks.find((x) => x.id === r.id)
+          if (rb) live.current.changeBlock(rb, r.next, 'stretch the block')
         }
         return
       }
@@ -675,6 +947,12 @@ export default function Board() {
         return M.clampPos(e.clientX - r.left - d.ox, e.clientY - r.top - d.oy, L.tableWidth())
       }
 
+      if (t.kind === 'row' || t.kind === 'rowend') {
+        const r = t.el?.getBoundingClientRect()
+        L.reorder(d.kind, d.id, t.kind === 'row' ? t.id : null, !!r && e.clientY > r.top + r.height / 2)
+        return
+      }
+
       if (d.kind === 'bitem') {
         if (['when', 'table', 'node', 'menu'].includes(t.kind)) L.moveBlockItem(d.id, t.kind, t.id, t.kind === 'table' ? tablePos() : null)
         return
@@ -683,7 +961,10 @@ export default function Board() {
       if (d.kind === 'blk') {
         const b = L.day.blocks.find((x) => x.id === d.id)
         if (!b) return
-        if (t.kind === 'grid' || t.kind === 'blk') L.day.updateBlock(b.id, { start: M.startFromY(gridY(e, d.oy), b.dur) })
+        if (t.kind === 'grid' || t.kind === 'blk') {
+          const start = M.startFromY(gridY(e, d.oy), b.dur)
+          if (start !== b.start) L.changeBlock(b, { start }, 'move the block')
+        }
         else if (t.kind === 'table' || t.kind === 'node') L.unblock(b.id, 'node', tablePos())
         else if (t.kind === 'when') L.unblock(b.id, 'push', t.id)
         else if (t.kind === 'menu') L.unblock(b.id, 'none')
@@ -692,19 +973,30 @@ export default function Board() {
 
       const srcNode = d.kind === 'node' ? L.nodes.find((n) => n.id === d.id) : null
       const proj = d.kind === 'mproj' ? L.projects.find((p) => p.id === d.id) : null
-      const keys = srcNode
+      const area = d.kind === 'area' ? L.areas.find((a) => a.id === d.id) : null
+      const keys = area
+        ? area.nodes.flatMap((id) => L.nodes.find((n) => n.id === id)?.items ?? [])
+        : srcNode
         ? srcNode.items
         : proj
           ? L.shownTasks(proj).map((x) => `c:${x.id}`).filter((k) => !L.where.has(k))
           : [d.id]
-      const opts = srcNode ? { group: srcNode.group, name: srcNode.name } : proj ? { group: true, name: proj.name } : {}
+      const opts = area ? { group: true, name: area.name } : srcNode ? { group: srcNode.group, name: srcNode.name } : proj ? { group: true, name: proj.name } : {}
 
       if (t.kind === 'node') L.absorbInto(t.id, keys)
       else if (t.kind === 'blk') L.intoBlock(t.id, keys)
       else if (t.kind === 'grid') L.toCalendar(keys, gridY(e, d.oy), opts)
       else if (t.kind === 'when') L.push(keys, t.id)
-      else if (t.kind === 'menu') { if (srcNode || d.kind === 'item') L.offBoard(keys) }
-      else if (srcNode) L.setLayout((prev) => M.moveNode(prev, L.date, srcNode.id, tablePos()))
+      else if (t.kind === 'menu') { if (srcNode || area || d.kind === 'item') L.takeOff(keys) }
+      else if (area) {
+        const dx = e.clientX - d.sx
+        const dy = e.clientY - d.sy
+        L.layoutStep('move', (prev) => M.shiftArea(prev, L.date, area.id, dx, dy, L.tableWidth()))
+      }
+      else if (srcNode) {
+        const to = tablePos()
+        L.layoutStep('move', (prev) => M.moveNode(prev, L.date, srcNode.id, to))
+      }
       else L.place(keys, tablePos(), opts)
     }
 
@@ -728,6 +1020,14 @@ export default function Board() {
 
   useEffect(() => {
     const onKey = (e) => {
+      // Cmd+Z (Ctrl+Z elsewhere). Inside a text field the key is left alone so
+      // it undoes typing, as it does everywhere else.
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+        if (e.target.matches?.('input, textarea')) return
+        e.preventDefault()
+        live.current.undo?.()
+        return
+      }
       if (e.key !== 'Escape') return
       if (e.target.matches?.('input, textarea')) e.target.blur()
       else setOpen(null)
@@ -767,7 +1067,9 @@ export default function Board() {
 
   const openNode = open?.type === 'node' ? nodes.find((n) => n.id === open.id) : null
   const openBlock = open?.type === 'block' ? day.blocks.find((b) => b.id === open.id) : null
-  const meetings = M.markOverlaps(day.meetings.filter((m) => m.start + m.dur > M.DAY_START && m.start < M.DAY_END))
+  const meetings = M.meetingColumns(day.meetings.filter((m) => m.start + m.dur > M.DAY_START && m.start < M.DAY_END))
+  const openArea = open?.type === 'area' ? areas.find((a) => a.id === open.id) : null
+  const openMeeting = open?.type === 'meeting' ? day.meetings.find((m) => m.id === open.id) : null
   const gridHeight = M.yOf(M.DAY_END)
   const tableHeight = Math.max(660, nodes.reduce((m, n) => Math.max(m, n.y), 0) + M.NODE_H + 150)
 
@@ -839,6 +1141,7 @@ export default function Board() {
           <div className="bd-stats">{planned} planned, {day.blocks.length} {day.blocks.length === 1 ? 'block' : 'blocks'}, {day.meetings.length} {day.meetings.length === 1 ? 'meeting' : 'meetings'}</div>
           <div className="bd-spacer" />
           {loadError && <span className="bd-err">Could not load everything: {loadError}</span>}
+          <button type="button" className="bd-linkbtn" title="Undo the last action (Cmd+Z)" onClick={undo}>Undo</button>
           <a className="bd-linkbtn" href="#">Back to Today</a>
         </header>
 
@@ -931,7 +1234,7 @@ export default function Board() {
               className="bd-table"
               ref={tableRef}
               style={{ minHeight: tableHeight }}
-              onClick={clicked((e) => { if (e.target === tableRef.current) setOpen(null) })}
+              onClick={clicked((e) => { if (e.target === tableRef.current) { setOpen(null); setPicked(new Set()) } })}
               onDoubleClick={(e) => {
                 if (e.target !== tableRef.current) return
                 const r = tableRef.current.getBoundingClientRect()
@@ -942,6 +1245,48 @@ export default function Board() {
               {!nodes.length && !spot && (
                 <div className="bd-emptyspace">Nothing laid out for {dayLabel} yet. Drag tasks in from the menu, or double-click here to add one.</div>
               )}
+              {areas.map((a) => {
+                const r = areaRects[a.id]
+                if (!r) return null
+                const isOpen = open?.type === 'area' && open.id === a.id
+                return (
+                  <div key={a.id} className={`bd-area${isOpen ? ' open' : ''}`} style={{ left: r.x, top: r.y, width: r.w, height: r.h }}>
+                    <div
+                      className="bd-ahead"
+                      data-drag="area"
+                      data-id={a.id}
+                      tabIndex={0}
+                      role="button"
+                      aria-label={`Open ${a.name}`}
+                      onClick={clicked(() => setOpen({ type: 'area', id: a.id }))}
+                      onKeyDown={(e) => { if (e.key === 'Enter') setOpen({ type: 'area', id: a.id }) }}
+                    >
+                      <span className="bd-aname">{a.name}</span>
+                      <span className="bd-ncount">{a.nodes.length} {a.nodes.length === 1 ? 'group' : 'groups'}, {areaKeys(a).length} tasks</span>
+                    </div>
+                  </div>
+                )
+              })}
+              {picked.size > 0 && (
+                <form
+                  className="bd-pickbar"
+                  autoComplete="off"
+                  onSubmit={(e) => { e.preventDefault(); groupPicked(String(new FormData(e.target).get('name') || '')) }}
+                >
+                  <span className="bd-mono">{picked.size} selected</span>
+                  <input
+                    name="name"
+                    autoFocus
+                    placeholder="Name this area"
+                    aria-label="Area name"
+                    defaultValue={taskList([...picked].flatMap((id) => nodes.find((n) => n.id === id)?.items ?? [])).every((t) => t.pillar === 'arrow') ? 'Arrow' : ''}
+                    onFocus={(e) => e.target.select()}
+                    onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); setPicked(new Set()) } }}
+                  />
+                  <button type="submit" className="bd-btn">Group</button>
+                  <button type="button" className="bd-btn" onClick={() => setPicked(new Set())}>Cancel</button>
+                </form>
+              )}
               {nodes.map((n) => {
                 const ts = taskList(n.items)
                 if (!ts.length) return null
@@ -949,7 +1294,7 @@ export default function Board() {
                 return (
                   <div
                     key={n.id}
-                    className={`bd-node ${n.group ? 'stack' : 'single'}${isOpen ? ' open' : ''}`}
+                    className={`bd-node ${n.group ? 'stack' : 'single'}${isOpen ? ' open' : ''}${picked.has(n.id) ? ' picked' : ''}`}
                     data-node={n.id}
                     data-drag="node"
                     data-id={n.id}
@@ -1035,8 +1380,24 @@ export default function Board() {
                   {meetings.map((g) => {
                     const top = M.yOf(Math.max(g.start, M.DAY_START))
                     const bottom = M.yOf(Math.min(g.start + g.dur, M.DAY_END))
+                    const isOpen = open?.type === 'meeting' && open.id === g.id
                     return (
-                      <div key={g.id} className={`bd-mtg${g.lap ? ' lap' : ''}`} style={{ top, height: Math.max(bottom - top - 2, 12) }} title={`${g.title}, ${M.fmtTime(g.start)} to ${M.fmtTime(g.start + g.dur)}`}>
+                      <div
+                        key={g.id}
+                        className={`bd-mtg${isOpen ? ' open' : ''}`}
+                        style={{
+                          top,
+                          height: Math.max(bottom - top - 2, 14),
+                          left: `calc(58% + ${g.col} * (42% / ${g.cols}))`,
+                          width: `calc(42% / ${g.cols} - 2px)`,
+                        }}
+                        title={`${g.title}, ${M.fmtTime(g.start)} to ${M.fmtTime(g.start + g.dur)}`}
+                        tabIndex={0}
+                        role="button"
+                        aria-label={`Open event ${g.title}, ${M.fmtTime(g.start)}`}
+                        onClick={clicked(() => setOpen({ type: 'meeting', id: g.id }))}
+                        onKeyDown={(e) => { if (e.key === 'Enter') setOpen({ type: 'meeting', id: g.id }) }}
+                      >
                         <span className="bd-mtt">{g.title}</span>
                       </div>
                     )
@@ -1089,8 +1450,13 @@ export default function Board() {
                   {dayKey === 'today' && nowMin > M.DAY_START && nowMin < M.DAY_END && <div className="bd-now" style={{ top: M.yOf(nowMin) }} />}
                 </div>
                 <div className="bd-quiet">
-                  {day.loading ? 'Loading the calendar.' : 'Meetings come from your calendars and cannot be moved here. Drop a task or a stack on the grid to block time, drag a block to move it, pull its top or bottom edge to stretch it. Double-click an empty time to add something there.'}
+                  {day.loading ? 'Loading the calendar.' : 'Meetings come from your calendars and cannot be moved here. Click one to see it or remove it from this day. Drop a task or a stack on the grid to block time, drag a block to move it, pull its top or bottom edge to stretch it. Double-click an empty time to add something there.'}
                 </div>
+                {day.hiddenCount > 0 && (
+                  <button type="button" className="bd-more" onClick={() => day.restoreHidden()}>
+                    {day.hiddenCount} removed from this day. Show {day.hiddenCount === 1 ? 'it' : 'them'} again
+                  </button>
+                )}
               </>
             )}
           </aside>
@@ -1112,14 +1478,17 @@ export default function Board() {
               autoFocus={focusName}
               onFocus={(e) => { if (focusName) { e.target.select(); setFocusName(false) } }}
               onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur() }}
-              onBlur={(e) => setLayout((prev) => M.renameNode(prev, date, openNode.id, e.target.value))}
+              onBlur={(e) => {
+                const v = e.target.value
+                if (v.trim() !== openNode.name) layoutStep('rename', (prev) => M.renameNode(prev, date, openNode.id, v))
+              }}
             />
           )}
           <div className="bd-dacts">
             {openNode.group && (
               <>
                 <button type="button" className="bd-btn" onClick={() => taskList(openNode.items).filter((t) => !t.done).forEach((t) => tickTask(t.key))}>Tick all</button>
-                <button type="button" className="bd-btn" onClick={() => { setLayout((prev) => M.ungroup(prev, date, openNode.id, tableWidth())); setOpen(null) }}>Ungroup</button>
+                <button type="button" className="bd-btn" onClick={() => { layoutStep('ungroup', (prev) => M.ungroup(prev, date, openNode.id, tableWidth())); setOpen(null) }}>Ungroup</button>
               </>
             )}
             {pushTargets.map((p) => (
@@ -1130,11 +1499,12 @@ export default function Board() {
             {taskList(openNode.items).map((t) => (
               <ItemRow
                 key={t.key}
+                rowId={t.key}
                 drag={t.done ? null : ['item', t.key]}
                 title={t.title}
                 done={t.done}
                 onTick={() => tickTask(t.key)}
-                onTakeOut={openNode.group ? () => setLayout((prev) => M.takeOut(prev, date, openNode.id, t.key, tableWidth())) : null}
+                onTakeOut={openNode.group ? () => layoutStep('take out', (prev) => M.takeOut(prev, date, openNode.id, t.key, tableWidth())) : null}
                 {...itemProps(t.key, openNode.group ? openNode.name : null, openNode.items)}
               />
             ))}
@@ -1156,6 +1526,87 @@ export default function Board() {
         </aside>
       )}
 
+      {openMeeting && (() => {
+        const end = openMeeting.start + openMeeting.dur
+        const clash = day.meetings.filter((m) => m.id !== openMeeting.id && m.start < end && openMeeting.start < m.start + m.dur)
+        const mine = day.blocks.filter((b) => b.start < end && openMeeting.start < b.start + b.dur)
+        return (
+          <aside className="bd-drawer" aria-label="Event details">
+            <div className="bd-dtop">
+              <span className="bd-mono">Calendar event</span>
+              <button type="button" className="bd-linkbtn" onClick={() => setOpen(null)}>Close</button>
+            </div>
+            <h2 className="bd-dtitle">{openMeeting.title}</h2>
+            <dl className="bd-facts">
+              <dt>When</dt><dd>{M.longDate(date)}, {M.fmtTime(openMeeting.start)} to {M.fmtTime(end)}</dd>
+              <dt>Length</dt><dd>{openMeeting.dur} min</dd>
+              {clash.length > 0 && <><dt>Overlaps</dt><dd>{clash.map((m) => `${m.title} (${M.fmtTime(m.start)})`).join(', ')}</dd></>}
+              {mine.length > 0 && <><dt>Your blocks then</dt><dd>{mine.map((b) => `${b.title} (${M.fmtTime(b.start)})`).join(', ')}</dd></>}
+            </dl>
+            <div className="bd-dacts">
+              <button type="button" className="bd-btn" onClick={() => removeMeeting(openMeeting)}>Remove from my day</button>
+            </div>
+            <div className="bd-quiet">Removing hides it from this day's plan on this laptop. The event stays on your calendar. Today's calendar feed only carries the title and time, so there is no location, invite list or description to show.</div>
+          </aside>
+        )
+      })()}
+
+      {openArea && (() => {
+        const members = openArea.nodes.map((id) => nodes.find((n) => n.id === id)).filter(Boolean)
+        const all = taskList(members.flatMap((n) => n.items))
+        const todo = all.filter((t) => !t.done)
+        const count = (k) => todo.filter((t) => (t.kind ?? null) === k).length
+        return (
+          <aside className="bd-drawer" aria-label="Area view">
+            <div className="bd-dtop">
+              <span className="bd-mono">Area, {members.length} {members.length === 1 ? 'group' : 'groups'}, {all.length} tasks</span>
+              <button type="button" className="bd-linkbtn" onClick={() => setOpen(null)}>Close</button>
+            </div>
+            <input
+              key={openArea.id}
+              className="bd-gname"
+              defaultValue={openArea.name}
+              aria-label="Area name"
+              onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur() }}
+              onBlur={(e) => {
+                const v = e.target.value
+                if (v.trim() && v.trim() !== openArea.name) layoutStep('rename', (prev) => M.renameArea(prev, date, openArea.id, v))
+              }}
+            />
+            <div className="bd-asum">
+              <span className="bd-kind claude">Claude work {count('claude')}</span>
+              <span className="bd-kind deep">Deep work {count('deep')}</span>
+              <span className="bd-kind phys">Physical {count('phys')}</span>
+              <span className="bd-src">no kind yet {count(null)}</span>
+            </div>
+            <div className="bd-dacts">
+              <button type="button" className="bd-btn" onClick={() => { layoutStep('ungroup the area', (prev) => M.removeArea(prev, date, openArea.id)); setOpen(null) }}>Ungroup area</button>
+              {pushTargets.map((p) => (
+                <button key={p.id} type="button" className="bd-btn" onClick={() => push(areaKeys(openArea), p.id)}>Push to {p.label}</button>
+              ))}
+            </div>
+            {members.map((n) => (
+              <section key={n.id} className="bd-asec">
+                <div className="bd-asechead">
+                  <span className="bd-nname">{n.group ? n.name : 'Single task'}</span>
+                  <button type="button" className="bd-textbtn" onClick={() => layoutStep('take out of the area', (prev) => M.dropFromArea(prev, date, openArea.id, n.id))}>Take out of {openArea.name}</button>
+                </div>
+                {taskList(n.items).map((t) => (
+                  <ItemRow
+                    key={t.key}
+                    rowId={t.key}
+                    title={t.title}
+                    done={t.done}
+                    onTick={() => tickTask(t.key)}
+                    {...itemProps(t.key, n.group ? n.name : openArea.name, n.items)}
+                  />
+                ))}
+              </section>
+            ))}
+          </aside>
+        )
+      })()}
+
       {openBlock && (() => {
         const its = day.itemsByBlock.get(openBlock.id) ?? []
         const keys = its.map(itemKey).filter(Boolean)
@@ -1171,17 +1622,17 @@ export default function Board() {
               defaultValue={openBlock.title}
               aria-label="Block name"
               onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur() }}
-              onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== openBlock.title) day.updateBlock(openBlock.id, { title: v }) }}
+              onBlur={(e) => { const v = e.target.value.trim(); if (v && v !== openBlock.title) changeBlock(openBlock, { title: v }, 'rename the block') }}
             />
             <div className="bd-dacts">
               <span className="bd-mono">Length</span>
               {LENGTHS.map((m) => (
-                <button key={m} type="button" className={`bd-btn${openBlock.dur === m ? ' on' : ''}`} onClick={() => day.updateBlock(openBlock.id, { dur: m, start: Math.min(openBlock.start, M.DAY_END - m) })}>{m} min</button>
+                <button key={m} type="button" className={`bd-btn${openBlock.dur === m ? ' on' : ''}`} onClick={() => changeBlock(openBlock, { dur: m, start: Math.min(openBlock.start, M.DAY_END - m) }, 'change the length')}>{m} min</button>
               ))}
             </div>
             <div className="bd-dacts">
               {keys.length > 0 && <button type="button" className="bd-btn" onClick={() => unblock(openBlock.id, 'node')}>Take off calendar</button>}
-              {its.length === 0 && <button type="button" className="bd-btn" onClick={() => { day.deleteBlock(openBlock.id); setOpen(null) }}>Delete block</button>}
+              {its.length === 0 && <button type="button" className="bd-btn" onClick={() => removeEmptyBlock(openBlock)}>Delete block</button>}
             </div>
             {!its.length && <div className="bd-quiet">Nothing inside yet. Drop tasks or a stack onto this block, or type a step below.</div>}
             <div>
@@ -1191,24 +1642,20 @@ export default function Board() {
                 return (
                   <ItemRow
                     key={it.id}
-                    drag={key && !it.done ? ['bitem', it.id] : null}
+                    rowId={it.id}
+                    // Every open row can be dragged to reorder. Only a row that came from
+                    // Reminders or Course+ can also leave the block (see moveBlockItem).
+                    drag={it.done ? null : ['bitem', it.id]}
                     title={it.label}
                     done={it.done}
                     onTick={() => tickItem(it)}
-                    onTakeOut={key ? async () => {
-                      await day.removeItems([it.id])
-                      setLayout((prev) => {
-                        const links = { ...prev.links }
-                        delete links[it.id]
-                        return M.placeNode({ ...prev, links }, date, [key], M.freeSpot(M.dayNodes(prev, date), tableWidth()))
-                      })
-                    } : null}
+                    onTakeOut={key ? () => moveBlockItem(it.id, 'table') : null}
                     {...linked}
                   />
                 )
               })}
             </div>
-            <AddLine placeholder="Add a step to this block" onAdd={(v) => day.addItems(openBlock.id, [{ label: v }])} />
+            <AddLine placeholder="Add a step to this block" onAdd={(v) => addStep(openBlock.id, v)} />
           </aside>
         )
       })()}

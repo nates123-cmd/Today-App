@@ -92,6 +92,31 @@ export function markOverlaps(meetings) {
   }))
 }
 
+// Lay overlapping meetings side by side instead of on top of each other, so
+// every one keeps a visible, clickable title. Each meeting gets `col` (which
+// column) and `cols` (how many columns its cluster of overlaps needs).
+export function meetingColumns(meetings) {
+  const sorted = [...meetings].sort((a, b) => a.start - b.start || b.dur - a.dur)
+  const out = []
+  let cluster = []
+  let clusterEnd = -Infinity
+  const flush = () => {
+    const cols = cluster.reduce((m, x) => Math.max(m, x.col + 1), 0)
+    for (const x of cluster) out.push({ ...x, cols })
+    cluster = []
+  }
+  for (const m of sorted) {
+    if (m.start >= clusterEnd) flush()
+    const taken = new Set(cluster.filter((x) => x.start + x.dur > m.start).map((x) => x.col))
+    let col = 0
+    while (taken.has(col)) col++
+    cluster.push({ ...m, col })
+    clusterEnd = Math.max(clusterEnd, m.start + m.dur)
+  }
+  flush()
+  return out
+}
+
 // ─────────── days ───────────
 
 // Which Reminders filter a due date belongs to, relative to the real today.
@@ -242,8 +267,64 @@ export function dayNodes(layout, date) {
   return layout.days[date]?.nodes ?? []
 }
 
+// An area is a named set of nodes ("Arrow" holding three project groups). It
+// owns no tasks itself, only node ids, so it can never disagree with the nodes
+// about where a task is. An area whose nodes are all gone is gone too.
+export function dayAreas(layout, date) {
+  return layout.days[date]?.areas ?? []
+}
+
+function cleanAreas(areas, nodes) {
+  const ids = new Set(nodes.map((n) => n.id))
+  return areas.map((a) => ({ ...a, nodes: a.nodes.filter((id) => ids.has(id)) })).filter((a) => a.nodes.length)
+}
+
 function withNodes(layout, date, nodes) {
-  return { ...layout, days: { ...layout.days, [date]: { nodes: normalize(nodes) } } }
+  const clean = normalize(nodes)
+  return { ...layout, days: { ...layout.days, [date]: { nodes: clean, areas: cleanAreas(dayAreas(layout, date), clean) } } }
+}
+
+function withAreas(layout, date, areas) {
+  const nodes = dayNodes(layout, date)
+  return { ...layout, days: { ...layout.days, [date]: { nodes, areas: cleanAreas(areas, nodes) } } }
+}
+
+// Put these nodes into one named area. A node is in at most one area, so it
+// leaves whichever it was in.
+export function makeArea(layout, date, nodeIds, name) {
+  const have = new Set(dayNodes(layout, date).map((n) => n.id))
+  const ids = [...new Set(nodeIds)].filter((id) => have.has(id))
+  if (!ids.length) return layout
+  const others = dayAreas(layout, date).map((a) => ({ ...a, nodes: a.nodes.filter((id) => !ids.includes(id)) }))
+  return withAreas(layout, date, [...others, { id: newId(), name: (name || '').trim() || 'New area', nodes: ids }])
+}
+
+export function renameArea(layout, date, areaId, name) {
+  return withAreas(layout, date, dayAreas(layout, date).map((a) => (a.id === areaId ? { ...a, name: name.trim() || 'Area' } : a)))
+}
+
+// Dissolve the area. Its groups stay exactly where they are.
+export function removeArea(layout, date, areaId) {
+  return withAreas(layout, date, dayAreas(layout, date).filter((a) => a.id !== areaId))
+}
+
+export function dropFromArea(layout, date, areaId, nodeId) {
+  return withAreas(
+    layout,
+    date,
+    dayAreas(layout, date).map((a) => (a.id === areaId ? { ...a, nodes: a.nodes.filter((id) => id !== nodeId) } : a))
+  )
+}
+
+// Move an area: every group in it shifts by the same amount.
+export function shiftArea(layout, date, areaId, dx, dy, width) {
+  const area = dayAreas(layout, date).find((a) => a.id === areaId)
+  if (!area) return layout
+  return withNodes(
+    layout,
+    date,
+    dayNodes(layout, date).map((n) => (area.nodes.includes(n.id) ? { ...n, ...clampPos(n.x + dx, n.y + dy, width) } : n))
+  )
 }
 
 // A group with one task left is just a task; an empty node is nothing.
@@ -309,6 +390,24 @@ export function absorb(layout, date, targetId, keys, nameIfNew) {
   return { layout: withNodes(cleared, date, nodes), becameGroup }
 }
 
+// Move `id` within an ordered list so it lands just before `targetId`, or just
+// after it when `after` is set. No target means the end of the list.
+export function moveInList(list, id, targetId, after = false) {
+  if (!list.includes(id) || id === targetId) return list
+  const rest = list.filter((x) => x !== id)
+  const at = targetId != null && rest.includes(targetId) ? rest.indexOf(targetId) + (after ? 1 : 0) : rest.length
+  return [...rest.slice(0, at), id, ...rest.slice(at)]
+}
+
+// Reorder the tasks inside one group.
+export function reorderInNode(layout, date, nodeId, key, targetKey, after) {
+  return withNodes(
+    layout,
+    date,
+    dayNodes(layout, date).map((n) => (n.id === nodeId ? { ...n, items: moveInList(n.items, key, targetKey, after) } : n))
+  )
+}
+
 export function moveNode(layout, date, id, pos) {
   return withNodes(layout, date, dayNodes(layout, date).map((n) => (n.id === id ? { ...n, x: pos.x, y: pos.y } : n)))
 }
@@ -347,7 +446,7 @@ export function pruneLayout(layout, validKeys, keepDates) {
   const days = {}
   for (const date of keepDates) {
     const nodes = normalize(dayNodes(layout, date).map((n) => ({ ...n, items: n.items.filter((k) => validKeys.has(k)) })))
-    if (nodes.length) days[date] = { nodes }
+    if (nodes.length) days[date] = { nodes, areas: cleanAreas(dayAreas(layout, date), nodes) }
   }
   const keep = (obj) => Object.fromEntries(Object.entries(obj ?? {}).filter(([k]) => validKeys.has(k)))
   // A link (block item -> reminder) is only worth keeping while its reminder exists.
@@ -378,7 +477,7 @@ export function reconcilePending(layout, reminders) {
   const rekey = (obj) => Object.fromEntries(Object.entries(obj ?? {}).map(([k, v]) => [swap(k), v]))
   const days = {}
   for (const [date, day] of Object.entries(layout.days)) {
-    days[date] = { nodes: day.nodes.map((n) => ({ ...n, items: n.items.map(swap) })) }
+    days[date] = { ...day, nodes: day.nodes.map((n) => ({ ...n, items: n.items.map(swap) })) }
   }
   const links = Object.fromEntries(Object.entries(layout.links ?? {}).map(([itemId, key]) => [itemId, swap(key)]))
   return { ...layout, days, links, pending: still, kinds: rekey(layout.kinds), starts: rekey(layout.starts), doms: rekey(layout.doms) }

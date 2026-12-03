@@ -35,6 +35,23 @@ describe('time', () => {
     expect(M.hourToMin(11.75)).toBe(705)
     expect(M.minToHour(705)).toBe(11.75)
   })
+  it('lays overlapping meetings out in columns', () => {
+    const cols = M.meetingColumns([
+      { id: 'a', start: 540, dur: 60 },
+      { id: 'b', start: 555, dur: 30 },
+      { id: 'c', start: 570, dur: 30 },
+      { id: 'd', start: 660, dur: 30 },
+    ])
+    const by = Object.fromEntries(cols.map((m) => [m.id, [m.col, m.cols]]))
+    expect(by.a).toEqual([0, 3])
+    expect(by.b).toEqual([1, 3])
+    expect(by.c).toEqual([2, 3])
+    // Not touching the others: full width again.
+    expect(by.d).toEqual([0, 1])
+    // A column is reused once the meeting in it has ended.
+    const reuse = M.meetingColumns([{ id: 'a', start: 540, dur: 60 }, { id: 'b', start: 540, dur: 15 }, { id: 'c', start: 570, dur: 30 }])
+    expect(Object.fromEntries(reuse.map((m) => [m.id, m.col]))).toEqual({ a: 0, b: 1, c: 1 })
+  })
   it('flags a meeting that overlaps an earlier one', () => {
     const laps = M.markOverlaps([{ start: 600, dur: 60 }, { start: 630, dur: 30 }, { start: 660, dur: 30 }]).map((m) => m.lap)
     expect(laps).toEqual([false, true, false])
@@ -133,6 +150,53 @@ describe('layout', () => {
     const out = M.takeOut(l, D, id, 'r:2', 900)
     expect(items(out)).toEqual([['r:1', 'r:3'], ['r:2']])
     expect(items(M.ungroup(l, D, id, 900))).toEqual([['r:1'], ['r:2'], ['r:3']])
+  })
+  it('reorders a list by dropping before or after another entry', () => {
+    const l = ['a', 'b', 'c', 'd']
+    expect(M.moveInList(l, 'd', 'a')).toEqual(['d', 'a', 'b', 'c'])
+    expect(M.moveInList(l, 'a', 'c', true)).toEqual(['b', 'c', 'a', 'd'])
+    expect(M.moveInList(l, 'a', 'c')).toEqual(['b', 'a', 'c', 'd'])
+    expect(M.moveInList(l, 'b', null)).toEqual(['a', 'c', 'd', 'b'])
+    expect(M.moveInList(l, 'b', 'b')).toBe(l)
+    expect(M.moveInList(l, 'zz', 'a')).toBe(l)
+  })
+  it('reorders the tasks inside one group and leaves other groups alone', () => {
+    let l = M.placeNode(M.emptyLayout(), D, ['r:1', 'r:2', 'r:3'], pos, { name: 'A' })
+    l = M.placeNode(l, D, ['r:8', 'r:9'], { x: 400, y: 50 }, { name: 'B' })
+    const id = M.dayNodes(l, D)[0].id
+    expect(items(M.reorderInNode(l, D, id, 'r:3', 'r:1', false))).toEqual([['r:3', 'r:1', 'r:2'], ['r:8', 'r:9']])
+  })
+  it('groups nodes into a named area, one area per node', () => {
+    let l = M.placeNode(M.emptyLayout(), D, ['r:1', 'r:2'], pos, { name: 'A' })
+    l = M.placeNode(l, D, ['r:3', 'r:4'], { x: 400, y: 50 }, { name: 'B' })
+    l = M.placeNode(l, D, ['r:5'], { x: 400, y: 300 })
+    const [a, b, c] = M.dayNodes(l, D).map((n) => n.id)
+    l = M.makeArea(l, D, [a, b], ' Arrow ')
+    expect(M.dayAreas(l, D)).toMatchObject([{ name: 'Arrow', nodes: [a, b] }])
+    // b moves to a second area and leaves the first.
+    l = M.makeArea(l, D, [b, c], '')
+    expect(M.dayAreas(l, D).map((x) => [x.name, x.nodes])).toEqual([['Arrow', [a]], ['New area', [b, c]]])
+    expect(M.makeArea(l, D, ['nope'], 'X')).toBe(l)
+  })
+  it('keeps an area in step with its nodes', () => {
+    let l = M.placeNode(M.emptyLayout(), D, ['r:1', 'r:2'], pos, { name: 'A' })
+    l = M.placeNode(l, D, ['r:3'], { x: 400, y: 50 })
+    const [a, b] = M.dayNodes(l, D).map((n) => n.id)
+    l = M.makeArea(l, D, [a, b], 'Arrow')
+    const area = M.dayAreas(l, D)[0].id
+    // Moving the area moves every group in it by the same amount.
+    const moved = M.shiftArea(l, D, area, 20, 30, 2000)
+    expect(M.dayNodes(moved, D).map((n) => [n.x, n.y])).toEqual([[60, 80], [420, 80]])
+    // A node that disappears leaves the area; the last one takes the area with it.
+    l = M.removeKeys(l, D, ['r:3'])
+    expect(M.dayAreas(l, D)[0].nodes).toEqual([a])
+    expect(M.dayAreas(M.removeKeys(l, D, ['r:1', 'r:2']), D)).toEqual([])
+    // Dissolving an area leaves its groups where they are.
+    expect(items(M.removeArea(l, D, area))).toEqual([['r:1', 'r:2']])
+    // Pruning and placeholder swaps carry areas along.
+    expect(M.dayAreas(M.pruneLayout(l, new Set(['r:1', 'r:2']), [D]), D)).toHaveLength(1)
+    const pend = { ...l, pending: [{ key: 'p:z', title: 'Zed', due: D, at: 1 }] }
+    expect(M.dayAreas(M.reconcilePending(pend, [{ id: 'q', title: 'Zed', dueDate: D }]), D)).toHaveLength(1)
   })
   it('keeps days separate', () => {
     let l = M.placeNode(M.emptyLayout(), D, ['r:1'], pos)

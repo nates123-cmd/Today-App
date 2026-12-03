@@ -17,7 +17,7 @@ import { useVisibilityKey } from './useVisibilityKey'
 import { isoDate, addDays } from './day'
 import { dedupeBlocks } from './usePlacedBlocks'
 import { useDismissedEvents } from './useDismissedEvents'
-import { filterDismissed } from './dismissedEvents'
+import { filterDismissed, countDismissed } from './dismissedEvents'
 import { liveElapsed } from './useBlockItems'
 import { hourToMin, minToHour } from './boardModel'
 
@@ -96,8 +96,9 @@ export function useBoardReminders() {
     if (action !== 'create' && !sourceId) return
     const row = { action, payload: payload ?? {} }
     if (sourceId) row.source_id = sourceId
-    const { error } = await supabase.from(ACTIONS).insert(row)
+    const { data, error } = await supabase.from(ACTIONS).insert(row).select('id')
     if (error) console.error(`today_reminder_actions ${action}`, error)
+    return data?.[0]?.id ?? null
   }, [])
 
   // Tick or untick. Flips the row AND queues the Apple write; without the
@@ -131,13 +132,28 @@ export function useBoardReminders() {
   // Only Apple can create a reminder, so this queues the request. The row
   // shows up in `rows` after the Mac agent's next run.
   const create = useCallback(
-    async (title, dueISO) => {
-      await queue('create', null, { title, due: dueISO })
-    },
+    async (title, dueISO) => queue('create', null, { title, due: dueISO }),
     [queue]
   )
 
-  return { rows, loading, error, reload: load, setCompleted, setDue, create }
+  // Pull back a "create" the Mac agent has not applied yet. Returns false when
+  // it is too late (the reminder already exists in Apple) or nothing was
+  // queued. The status filter is what makes this safe: an applied action is
+  // left alone.
+  const cancelCreate = useCallback(async (actionId) => {
+    if (!actionId) return false
+    const { data, error } = await supabase
+      .from(ACTIONS)
+      .delete()
+      .eq('id', actionId)
+      .eq('action', 'create')
+      .eq('status', 'pending')
+      .select('id')
+    if (error) console.error('today_reminder_actions cancel', error)
+    return !error && (data ?? []).length > 0
+  }, [])
+
+  return { rows, loading, error, reload: load, setCompleted, setDue, create, cancelCreate }
 }
 
 // ─────────── Course+ ───────────
@@ -164,6 +180,13 @@ export async function createCourseTask(projectId, label) {
     return null
   }
   return id
+}
+
+// Only ever called to undo createCourseTask, with the id that call returned.
+export async function deleteCourseTask(taskId) {
+  const { error } = await supabase.from('cp_tasks').delete().eq('id', taskId)
+  if (error) console.error('cp_tasks delete', error)
+  return !error
 }
 
 // ─────────── one day of blocks ───────────
@@ -224,7 +247,7 @@ export function useBoardDay(date) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
   const visibilityKey = useVisibilityKey()
-  const { dismissed } = useDismissedEvents(date)
+  const { dismissed, dismiss, restore, restoreAll } = useDismissedEvents(date)
 
   const reload = useCallback(async () => {
     const [b, i] = await Promise.all([
@@ -254,8 +277,14 @@ export function useBoardDay(date) {
   const visible = useMemo(() => {
     const events = dedupeBlocks(rows.filter((b) => b.type === 'meeting'))
     const own = rows.filter((b) => b.type !== 'meeting')
-    return filterDismissed([...events, ...own], dismissed)
+    // Removing an event from the day hides calendar events only. The same
+    // hour-and-title key must not also swallow one of his own blocks.
+    return [...filterDismissed(events, dismissed), ...own]
   }, [rows, dismissed])
+  const hiddenCount = useMemo(
+    () => countDismissed(rows.filter((b) => b.type === 'meeting'), dismissed),
+    [rows, dismissed]
+  )
   // Calendar events are read-only. Proposals are suggestions the phone app
   // owns ("tapping Propose replaces all of them"), so the Board leaves them out
   // rather than let him plan on top of something that can vanish.
@@ -371,6 +400,25 @@ export function useBoardDay(date) {
     [reload]
   )
 
+  // New order for one block's checklist. Writes `position` the way the phone's
+  // own reorder does, and only for the rows that actually moved.
+  const reorderItems = useCallback(async (orderedIds) => {
+    const rank = new Map(orderedIds.map((id, i) => [id, i]))
+    const moved = []
+    setItems((prev) => {
+      const next = prev.map((i) => {
+        if (!rank.has(i.id) || rank.get(i.id) === i.position) return i
+        moved.push(i.id)
+        return { ...i, position: rank.get(i.id) }
+      })
+      return next.sort((a, b) => a.position - b.position)
+    })
+    const results = await Promise.all(
+      orderedIds.map((id) => supabase.from(ITEMS).update({ position: rank.get(id) }).eq('id', id))
+    )
+    for (const r of results) if (r.error) console.error('block_items reorder', r.error)
+  }, [])
+
   const removeItems = useCallback(
     async (ids) => {
       if (!ids.length) return
@@ -423,6 +471,11 @@ export function useBoardDay(date) {
     deleteBlock,
     addItems,
     removeItems,
+    reorderItems,
+    hiddenCount,
+    dismissMeeting: dismiss,
+    restoreMeeting: restore,
+    restoreHidden: restoreAll,
     toggleItem,
   }
 }

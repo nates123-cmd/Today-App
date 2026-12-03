@@ -52,7 +52,20 @@ export function useDismissedEvents(dateISO) {
     [dismissed, persist]
   )
 
+  // Bring back one event. The Board's undo needs this; restoreAll would also
+  // un-hide every other event removed that day.
+  const restore = useCallback(
+    (block) => {
+      const k = eventKey(block)
+      if (!k || !dismissed.has(k)) return
+      const next = new Set(dismissed)
+      next.delete(k)
+      persist(next)
+    },
+    [dismissed, persist]
+  )
+
   const restoreAll = useCallback(() => persist(new Set()), [persist])
 
-  return { dismissed, dismiss, restoreAll }
+  return { dismissed, dismiss, restore, restoreAll }
 }

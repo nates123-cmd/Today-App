@@ -124,7 +124,8 @@ window.fetch = async (input, init = {}) => {
   const body = init.body ? JSON.parse(init.body) : null
   writes.push({ method, table, query: url.search, body })
   if (method === 'POST') {
-    const added = (Array.isArray(body) ? body : [body]).map((r) => ({ id: uid(), ...r }))
+    const defaults = table === 'today_reminder_actions' ? { status: 'pending' } : table === 'block_items' ? { done: false } : {}
+    const added = (Array.isArray(body) ? body : [body]).map((r) => ({ id: uid(), ...defaults, ...r }))
     rows.push(...added)
     return want ? reply(added) : json(null, 201)
   }
