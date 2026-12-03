@@ -134,6 +134,21 @@ describe('layout', () => {
     expect(items(out)).toEqual([['r:1', 'r:3'], ['r:2']])
     expect(items(M.ungroup(l, D, id, 900))).toEqual([['r:1'], ['r:2'], ['r:3']])
   })
+  it('reorders a list by dropping before or after another entry', () => {
+    const l = ['a', 'b', 'c', 'd']
+    expect(M.moveInList(l, 'd', 'a')).toEqual(['d', 'a', 'b', 'c'])
+    expect(M.moveInList(l, 'a', 'c', true)).toEqual(['b', 'c', 'a', 'd'])
+    expect(M.moveInList(l, 'a', 'c')).toEqual(['b', 'a', 'c', 'd'])
+    expect(M.moveInList(l, 'b', null)).toEqual(['a', 'c', 'd', 'b'])
+    expect(M.moveInList(l, 'b', 'b')).toBe(l)
+    expect(M.moveInList(l, 'zz', 'a')).toBe(l)
+  })
+  it('reorders the tasks inside one group and leaves other groups alone', () => {
+    let l = M.placeNode(M.emptyLayout(), D, ['r:1', 'r:2', 'r:3'], pos, { name: 'A' })
+    l = M.placeNode(l, D, ['r:8', 'r:9'], { x: 400, y: 50 }, { name: 'B' })
+    const id = M.dayNodes(l, D)[0].id
+    expect(items(M.reorderInNode(l, D, id, 'r:3', 'r:1', false))).toEqual([['r:3', 'r:1', 'r:2'], ['r:8', 'r:9']])
+  })
   it('keeps days separate', () => {
     let l = M.placeNode(M.emptyLayout(), D, ['r:1'], pos)
     l = M.placeNode(l, '2026-12-02', ['r:2'], pos)

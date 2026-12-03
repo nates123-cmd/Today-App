@@ -371,6 +371,25 @@ export function useBoardDay(date) {
     [reload]
   )
 
+  // New order for one block's checklist. Writes `position` the way the phone's
+  // own reorder does, and only for the rows that actually moved.
+  const reorderItems = useCallback(async (orderedIds) => {
+    const rank = new Map(orderedIds.map((id, i) => [id, i]))
+    const moved = []
+    setItems((prev) => {
+      const next = prev.map((i) => {
+        if (!rank.has(i.id) || rank.get(i.id) === i.position) return i
+        moved.push(i.id)
+        return { ...i, position: rank.get(i.id) }
+      })
+      return next.sort((a, b) => a.position - b.position)
+    })
+    const results = await Promise.all(
+      orderedIds.map((id) => supabase.from(ITEMS).update({ position: rank.get(id) }).eq('id', id))
+    )
+    for (const r of results) if (r.error) console.error('block_items reorder', r.error)
+  }, [])
+
   const removeItems = useCallback(
     async (ids) => {
       if (!ids.length) return
@@ -423,6 +442,7 @@ export function useBoardDay(date) {
     deleteBlock,
     addItems,
     removeItems,
+    reorderItems,
     toggleItem,
   }
 }

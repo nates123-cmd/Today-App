@@ -309,6 +309,24 @@ export function absorb(layout, date, targetId, keys, nameIfNew) {
   return { layout: withNodes(cleared, date, nodes), becameGroup }
 }
 
+// Move `id` within an ordered list so it lands just before `targetId`, or just
+// after it when `after` is set. No target means the end of the list.
+export function moveInList(list, id, targetId, after = false) {
+  if (!list.includes(id) || id === targetId) return list
+  const rest = list.filter((x) => x !== id)
+  const at = targetId != null && rest.includes(targetId) ? rest.indexOf(targetId) + (after ? 1 : 0) : rest.length
+  return [...rest.slice(0, at), id, ...rest.slice(at)]
+}
+
+// Reorder the tasks inside one group.
+export function reorderInNode(layout, date, nodeId, key, targetKey, after) {
+  return withNodes(
+    layout,
+    date,
+    dayNodes(layout, date).map((n) => (n.id === nodeId ? { ...n, items: moveInList(n.items, key, targetKey, after) } : n))
+  )
+}
+
 export function moveNode(layout, date, id, pos) {
   return withNodes(layout, date, dayNodes(layout, date).map((n) => (n.id === id ? { ...n, x: pos.x, y: pos.y } : n)))
 }

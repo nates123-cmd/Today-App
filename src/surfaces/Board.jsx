@@ -69,9 +69,9 @@ function AddLine({ placeholder, onAdd, sub }) {
 // One task as it appears inside a group or a block.
 // `drag`: [kind, id] makes the row draggable out of the inside view, onto a
 // push zone, the open space or another group.
-function ItemRow({ title, done, pillar, source, kind, start, canAct, onTick, onKind, onStart, onCopy, onTakeOut, drag }) {
+function ItemRow({ title, done, pillar, source, kind, start, canAct, onTick, onKind, onStart, onCopy, onTakeOut, drag, rowId }) {
   return (
-    <div className={`bd-item${done ? ' done' : ''}`} {...(drag ? { 'data-drag': drag[0], 'data-id': drag[1] } : {})}>
+    <div className={`bd-item${done ? ' done' : ''}`} data-row={rowId} {...(drag ? { 'data-drag': drag[0], 'data-id': drag[1] } : {})}>
       <button type="button" className="bd-check" aria-pressed={done} aria-label={`Done: ${title}`} onClick={onTick} />
       <div className="bd-ib">
         <div className="bd-itop">
@@ -374,6 +374,20 @@ export default function Board() {
   // One task dragged out of a calendar block's inside view. It leaves the block
   // first, then goes wherever it was dropped. Only tasks that came from
   // Reminders or Course+ can leave; a step typed into the block has nowhere to go.
+  // A row dropped on another row of the same inside view: change the order.
+  // In a group that is layout only. In a calendar block it is the checklist
+  // order the phone shows too.
+  const reorder = (kind, id, targetId, after) => {
+    if (kind === 'item') {
+      if (openNode) setLayout((prev) => M.reorderInNode(prev, date, openNode.id, id, targetId, after))
+      return
+    }
+    if (!openBlock) return
+    const ids = (day.itemsByBlock.get(openBlock.id) ?? []).map((it) => it.id)
+    const next = M.moveInList(ids, id, targetId, after)
+    if (next !== ids) day.reorderItems(next)
+  }
+
   const moveBlockItem = async (itemId, target, targetId, pos) => {
     const item = day.items.find((it) => it.id === itemId)
     const key = item && itemKey(item)
@@ -545,7 +559,7 @@ export default function Board() {
   // No dependency list: refreshed after every render, so a drop always acts on
   // the data that is on screen.
   useEffect(() => {
-    live.current = { nodes, day, projects, where, tasks, place, absorbInto, offBoard, push, toCalendar, intoBlock, unblock, moveBlockItem, shownTasks, setLayout, date, tableWidth }
+    live.current = { nodes, day, projects, where, tasks, place, absorbInto, offBoard, push, toCalendar, intoBlock, unblock, moveBlockItem, reorder, shownTasks, setLayout, date, tableWidth }
   })
 
   useEffect(() => {
@@ -555,6 +569,7 @@ export default function Board() {
     const wide = () => !window.matchMedia('(max-width: 820px)').matches
     const clearOver = () => {
       document.querySelectorAll('.bd-over').forEach((n) => n.classList.remove('bd-over'))
+      document.querySelectorAll('.bd-ins-before, .bd-ins-after').forEach((n) => n.classList.remove('bd-ins-before', 'bd-ins-after'))
       document.querySelectorAll('.bd-dropline').forEach((n) => n.remove())
     }
     const dropline = (min, text) => {
@@ -569,6 +584,12 @@ export default function Board() {
     const targetAt = (x, y) => {
       const el = document.elementFromPoint(x, y)
       if (!el?.closest) return null
+      // A row dragged within its own inside view is being reordered.
+      if (drag.kind === 'item' || drag.kind === 'bitem') {
+        const row = el.closest('.bd-item[data-row]')
+        if (row) return row.dataset.row === drag.id ? null : { kind: 'row', el: row, id: row.dataset.row }
+        if (el.closest('.bd-drawer')) return { kind: 'rowend', el: null }
+      }
       const node = el.closest('[data-node]')
       if (node && !(drag.kind === 'node' && node.dataset.node === drag.id)) return { kind: 'node', el: node, id: node.dataset.node }
       const blk = el.closest('[data-blk]')
@@ -635,6 +656,12 @@ export default function Board() {
       const t = targetAt(e.clientX, e.clientY)
       clearOver()
       if (!t) return
+      if (t.kind === 'row') {
+        const r = t.el.getBoundingClientRect()
+        t.el.classList.add(e.clientY > r.top + r.height / 2 ? 'bd-ins-after' : 'bd-ins-before')
+        return
+      }
+      if (t.kind === 'rowend') return
       if (!(t.kind === 'menu' && (drag.kind === 'mtask' || drag.kind === 'mproj'))) t.el.classList.add('bd-over')
       if (t.kind === 'grid' || (t.kind === 'blk' && drag.kind === 'blk')) {
         const b = drag.kind === 'blk' ? live.current.day.blocks.find((x) => x.id === drag.id) : null
@@ -673,6 +700,12 @@ export default function Board() {
       const tablePos = () => {
         const r = tableRef.current.getBoundingClientRect()
         return M.clampPos(e.clientX - r.left - d.ox, e.clientY - r.top - d.oy, L.tableWidth())
+      }
+
+      if (t.kind === 'row' || t.kind === 'rowend') {
+        const r = t.el?.getBoundingClientRect()
+        L.reorder(d.kind, d.id, t.kind === 'row' ? t.id : null, !!r && e.clientY > r.top + r.height / 2)
+        return
       }
 
       if (d.kind === 'bitem') {
@@ -1130,6 +1163,7 @@ export default function Board() {
             {taskList(openNode.items).map((t) => (
               <ItemRow
                 key={t.key}
+                rowId={t.key}
                 drag={t.done ? null : ['item', t.key]}
                 title={t.title}
                 done={t.done}
@@ -1191,7 +1225,10 @@ export default function Board() {
                 return (
                   <ItemRow
                     key={it.id}
-                    drag={key && !it.done ? ['bitem', it.id] : null}
+                    rowId={it.id}
+                    // Every open row can be dragged to reorder. Only a row that came from
+                    // Reminders or Course+ can also leave the block (see moveBlockItem).
+                    drag={it.done ? null : ['bitem', it.id]}
                     title={it.label}
                     done={it.done}
                     onTick={() => tickItem(it)}
