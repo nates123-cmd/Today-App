@@ -17,7 +17,7 @@ import { useVisibilityKey } from './useVisibilityKey'
 import { isoDate, addDays } from './day'
 import { dedupeBlocks } from './usePlacedBlocks'
 import { useDismissedEvents } from './useDismissedEvents'
-import { filterDismissed } from './dismissedEvents'
+import { filterDismissed, countDismissed } from './dismissedEvents'
 import { liveElapsed } from './useBlockItems'
 import { hourToMin, minToHour } from './boardModel'
 
@@ -247,7 +247,7 @@ export function useBoardDay(date) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
   const visibilityKey = useVisibilityKey()
-  const { dismissed } = useDismissedEvents(date)
+  const { dismissed, dismiss, restore, restoreAll } = useDismissedEvents(date)
 
   const reload = useCallback(async () => {
     const [b, i] = await Promise.all([
@@ -277,8 +277,14 @@ export function useBoardDay(date) {
   const visible = useMemo(() => {
     const events = dedupeBlocks(rows.filter((b) => b.type === 'meeting'))
     const own = rows.filter((b) => b.type !== 'meeting')
-    return filterDismissed([...events, ...own], dismissed)
+    // Removing an event from the day hides calendar events only. The same
+    // hour-and-title key must not also swallow one of his own blocks.
+    return [...filterDismissed(events, dismissed), ...own]
   }, [rows, dismissed])
+  const hiddenCount = useMemo(
+    () => countDismissed(rows.filter((b) => b.type === 'meeting'), dismissed),
+    [rows, dismissed]
+  )
   // Calendar events are read-only. Proposals are suggestions the phone app
   // owns ("tapping Propose replaces all of them"), so the Board leaves them out
   // rather than let him plan on top of something that can vanish.
@@ -466,6 +472,10 @@ export function useBoardDay(date) {
     addItems,
     removeItems,
     reorderItems,
+    hiddenCount,
+    dismissMeeting: dismiss,
+    restoreMeeting: restore,
+    restoreHidden: restoreAll,
     toggleItem,
   }
 }

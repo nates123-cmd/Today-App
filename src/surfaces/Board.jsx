@@ -11,7 +11,7 @@
 // is spelled out at the top of lib/boardModel.js: tasks and blocks are the
 // same rows the phone uses, and only the open-space layout is new, local state.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { usePillars } from '../lib/usePillars.js'
 import { useBoardReminders, useBoardDay, setCourseTaskDone, createCourseTask, deleteCourseTask } from '../lib/useBoardData.js'
 import { todayISO, tomorrowISO, isoDate, addDays, isPlanningTomorrow } from '../lib/day.js'
@@ -129,6 +129,8 @@ export default function Board() {
   const [entry, setEntry] = useState('')
   const [entryDom, setEntryDom] = useState(null)
   const [spot, setSpot] = useState(null) // { x, y } for a task typed straight into the open space
+  const [picked, setPicked] = useState(() => new Set()) // node ids caught by the last box-select
+  const [areaRects, setAreaRects] = useState({}) // area id -> the box drawn around its groups
   const [calSpot, setCalSpot] = useState(null) // start minute of a block being typed straight onto the calendar
   const [nowMin, setNowMin] = useState(() => new Date().getHours() * 60 + new Date().getMinutes())
 
@@ -257,6 +259,27 @@ export default function Board() {
   }, [layout, today, tomorrow, todayItems, tomItems, itemKey])
 
   const nodes = M.dayNodes(layout, date)
+  const areas = M.dayAreas(layout, date)
+
+  // An area is drawn as a box around wherever its groups currently sit. The
+  // groups size themselves to their content, so the box is measured from the
+  // page after each render rather than guessed.
+  useLayoutEffect(() => {
+    const table = tableRef.current
+    if (!table) return
+    const next = {}
+    for (const a of areas) {
+      const els = a.nodes.map((id) => table.querySelector(`[data-node="${id}"]`)).filter(Boolean)
+      if (!els.length) continue
+      const left = Math.min(...els.map((el) => el.offsetLeft))
+      const top = Math.min(...els.map((el) => el.offsetTop))
+      const right = Math.max(...els.map((el) => el.offsetLeft + el.offsetWidth))
+      const bottom = Math.max(...els.map((el) => el.offsetTop + el.offsetHeight))
+      const y = Math.max(0, top - 40)
+      next[a.id] = { x: Math.max(0, left - 12), y, w: right - left + 32, h: bottom - y + 20 }
+    }
+    setAreaRects((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
+  })
   const tableWidth = () => tableRef.current?.clientWidth || 700
 
   // ─────────── undo ───────────
@@ -521,6 +544,27 @@ export default function Board() {
     else say(mode === 'node' ? 'Back in the open space.' : 'Back in the menu.')
   }
 
+  // The groups caught by a box-select become one named area.
+  const groupPicked = (name) => {
+    if (!picked.size) return
+    layoutStep('group into an area', (prev) => M.makeArea(prev, date, [...picked], name))
+    setPicked(new Set())
+  }
+
+  const areaKeys = (area) => area.nodes.flatMap((id) => nodes.find((n) => n.id === id)?.items ?? [])
+
+  // Hide a calendar event from this day's plan. The event itself is not
+  // touched: Today does not own calendar rows and the sync would bring a
+  // deleted one straight back, so this is the same per-device "remove" the
+  // phone app uses.
+  const removeMeeting = (m) => {
+    const d = day
+    begin('remove the event').extras.push(() => d.restoreMeeting(m))
+    d.dismissMeeting(m)
+    setOpen(null)
+    say('Removed from this day. Cmd+Z brings it back.')
+  }
+
   // Move, stretch or rename a block.
   const changeBlock = (block, patch, label) => {
     const d = day
@@ -711,7 +755,7 @@ export default function Board() {
     live.current = {
       nodes, day, days: { today: dayToday, tom: dayTom }, projects, where, tasks, date, tableWidth, shownTasks,
       place, absorbInto, takeOff, push, toCalendar, intoBlock, unblock, moveBlockItem, reorder,
-      changeBlock, layoutStep, tickTask, tickItem, undo,
+      changeBlock, layoutStep, tickTask, tickItem, undo, areas, setPicked,
     }
   })
 
@@ -719,6 +763,7 @@ export default function Board() {
     let drag = null
     let ghost = null
     let rz = null
+    let mq = null // a box being dragged out on the open space
     const wide = () => !window.matchMedia('(max-width: 820px)').matches
     const clearOver = () => {
       document.querySelectorAll('.bd-over').forEach((n) => n.classList.remove('bd-over'))
@@ -744,7 +789,7 @@ export default function Board() {
         if (el.closest('.bd-drawer')) return { kind: 'rowend', el: null }
       }
       const node = el.closest('[data-node]')
-      if (node && !(drag.kind === 'node' && node.dataset.node === drag.id)) return { kind: 'node', el: node, id: node.dataset.node }
+      if (node && drag.kind !== 'area' && !(drag.kind === 'node' && node.dataset.node === drag.id)) return { kind: 'node', el: node, id: node.dataset.node }
       const blk = el.closest('[data-blk]')
       if (blk && !(drag.kind === 'blk' && blk.dataset.blk === drag.id)) return { kind: 'blk', el: blk, id: blk.dataset.blk }
       const grid = el.closest('.bd-grid')
@@ -762,6 +807,13 @@ export default function Board() {
     const down = (e) => {
       if (e.button !== 0 || !wide()) return
       if (e.target.closest('button, input, textarea, a')) return
+      // Pressing on empty open space starts a box-select. It only becomes one
+      // if the pointer then moves, so a click or a double-click still means
+      // what it always did.
+      if (e.target === tableRef.current) {
+        mq = { sx: e.clientX, sy: e.clientY, el: null }
+        return
+      }
       const handle = e.target.closest('[data-rz]')
       if (handle) {
         const b = live.current.day.blocks.find((x) => x.id === handle.dataset.id)
@@ -778,6 +830,33 @@ export default function Board() {
     }
 
     const move = (e) => {
+      if (mq) {
+        if (!mq.el) {
+          if (Math.abs(e.clientX - mq.sx) + Math.abs(e.clientY - mq.sy) < 6) return
+          mq.el = document.createElement('div')
+          mq.el.className = 'bd-marquee'
+          tableRef.current.appendChild(mq.el)
+        }
+        e.preventDefault()
+        const tr = tableRef.current.getBoundingClientRect()
+        const box = {
+          left: Math.max(Math.min(mq.sx, e.clientX), tr.left),
+          top: Math.max(Math.min(mq.sy, e.clientY), tr.top),
+          right: Math.min(Math.max(mq.sx, e.clientX), tr.right),
+          bottom: Math.min(Math.max(mq.sy, e.clientY), tr.bottom),
+        }
+        Object.assign(mq.el.style, {
+          left: `${box.left - tr.left}px`,
+          top: `${box.top - tr.top}px`,
+          width: `${Math.max(box.right - box.left, 0)}px`,
+          height: `${Math.max(box.bottom - box.top, 0)}px`,
+        })
+        tableRef.current.querySelectorAll('[data-node]').forEach((n) => {
+          const r = n.getBoundingClientRect()
+          n.classList.toggle('bd-picking', r.left < box.right && r.right > box.left && r.top < box.bottom && r.bottom > box.top)
+        })
+        return
+      }
       if (rz) {
         e.preventDefault()
         const delta = ((e.clientY - rz.sy) / M.HOUR_PX) * 60
@@ -824,6 +903,18 @@ export default function Board() {
     }
 
     const up = (e, cancelled) => {
+      if (mq) {
+        const m = mq
+        mq = null
+        if (!m.el) return
+        const ids = [...tableRef.current.querySelectorAll('.bd-picking')].map((n) => n.dataset.node)
+        tableRef.current.querySelectorAll('.bd-picking').forEach((n) => n.classList.remove('bd-picking'))
+        m.el.remove()
+        suppressClick.current = true
+        setTimeout(() => { suppressClick.current = false }, 60)
+        live.current.setPicked(new Set(cancelled ? [] : ids))
+        return
+      }
       if (rz) {
         const r = rz
         rz = null
@@ -882,18 +973,26 @@ export default function Board() {
 
       const srcNode = d.kind === 'node' ? L.nodes.find((n) => n.id === d.id) : null
       const proj = d.kind === 'mproj' ? L.projects.find((p) => p.id === d.id) : null
-      const keys = srcNode
+      const area = d.kind === 'area' ? L.areas.find((a) => a.id === d.id) : null
+      const keys = area
+        ? area.nodes.flatMap((id) => L.nodes.find((n) => n.id === id)?.items ?? [])
+        : srcNode
         ? srcNode.items
         : proj
           ? L.shownTasks(proj).map((x) => `c:${x.id}`).filter((k) => !L.where.has(k))
           : [d.id]
-      const opts = srcNode ? { group: srcNode.group, name: srcNode.name } : proj ? { group: true, name: proj.name } : {}
+      const opts = area ? { group: true, name: area.name } : srcNode ? { group: srcNode.group, name: srcNode.name } : proj ? { group: true, name: proj.name } : {}
 
       if (t.kind === 'node') L.absorbInto(t.id, keys)
       else if (t.kind === 'blk') L.intoBlock(t.id, keys)
       else if (t.kind === 'grid') L.toCalendar(keys, gridY(e, d.oy), opts)
       else if (t.kind === 'when') L.push(keys, t.id)
-      else if (t.kind === 'menu') { if (srcNode || d.kind === 'item') L.takeOff(keys) }
+      else if (t.kind === 'menu') { if (srcNode || area || d.kind === 'item') L.takeOff(keys) }
+      else if (area) {
+        const dx = e.clientX - d.sx
+        const dy = e.clientY - d.sy
+        L.layoutStep('move', (prev) => M.shiftArea(prev, L.date, area.id, dx, dy, L.tableWidth()))
+      }
       else if (srcNode) {
         const to = tablePos()
         L.layoutStep('move', (prev) => M.moveNode(prev, L.date, srcNode.id, to))
@@ -968,7 +1067,9 @@ export default function Board() {
 
   const openNode = open?.type === 'node' ? nodes.find((n) => n.id === open.id) : null
   const openBlock = open?.type === 'block' ? day.blocks.find((b) => b.id === open.id) : null
-  const meetings = M.markOverlaps(day.meetings.filter((m) => m.start + m.dur > M.DAY_START && m.start < M.DAY_END))
+  const meetings = M.meetingColumns(day.meetings.filter((m) => m.start + m.dur > M.DAY_START && m.start < M.DAY_END))
+  const openArea = open?.type === 'area' ? areas.find((a) => a.id === open.id) : null
+  const openMeeting = open?.type === 'meeting' ? day.meetings.find((m) => m.id === open.id) : null
   const gridHeight = M.yOf(M.DAY_END)
   const tableHeight = Math.max(660, nodes.reduce((m, n) => Math.max(m, n.y), 0) + M.NODE_H + 150)
 
@@ -1133,7 +1234,7 @@ export default function Board() {
               className="bd-table"
               ref={tableRef}
               style={{ minHeight: tableHeight }}
-              onClick={clicked((e) => { if (e.target === tableRef.current) setOpen(null) })}
+              onClick={clicked((e) => { if (e.target === tableRef.current) { setOpen(null); setPicked(new Set()) } })}
               onDoubleClick={(e) => {
                 if (e.target !== tableRef.current) return
                 const r = tableRef.current.getBoundingClientRect()
@@ -1144,6 +1245,48 @@ export default function Board() {
               {!nodes.length && !spot && (
                 <div className="bd-emptyspace">Nothing laid out for {dayLabel} yet. Drag tasks in from the menu, or double-click here to add one.</div>
               )}
+              {areas.map((a) => {
+                const r = areaRects[a.id]
+                if (!r) return null
+                const isOpen = open?.type === 'area' && open.id === a.id
+                return (
+                  <div key={a.id} className={`bd-area${isOpen ? ' open' : ''}`} style={{ left: r.x, top: r.y, width: r.w, height: r.h }}>
+                    <div
+                      className="bd-ahead"
+                      data-drag="area"
+                      data-id={a.id}
+                      tabIndex={0}
+                      role="button"
+                      aria-label={`Open ${a.name}`}
+                      onClick={clicked(() => setOpen({ type: 'area', id: a.id }))}
+                      onKeyDown={(e) => { if (e.key === 'Enter') setOpen({ type: 'area', id: a.id }) }}
+                    >
+                      <span className="bd-aname">{a.name}</span>
+                      <span className="bd-ncount">{a.nodes.length} {a.nodes.length === 1 ? 'group' : 'groups'}, {areaKeys(a).length} tasks</span>
+                    </div>
+                  </div>
+                )
+              })}
+              {picked.size > 0 && (
+                <form
+                  className="bd-pickbar"
+                  autoComplete="off"
+                  onSubmit={(e) => { e.preventDefault(); groupPicked(String(new FormData(e.target).get('name') || '')) }}
+                >
+                  <span className="bd-mono">{picked.size} selected</span>
+                  <input
+                    name="name"
+                    autoFocus
+                    placeholder="Name this area"
+                    aria-label="Area name"
+                    defaultValue={taskList([...picked].flatMap((id) => nodes.find((n) => n.id === id)?.items ?? [])).every((t) => t.pillar === 'arrow') ? 'Arrow' : ''}
+                    onFocus={(e) => e.target.select()}
+                    onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); setPicked(new Set()) } }}
+                  />
+                  <button type="submit" className="bd-btn">Group</button>
+                  <button type="button" className="bd-btn" onClick={() => setPicked(new Set())}>Cancel</button>
+                </form>
+              )}
               {nodes.map((n) => {
                 const ts = taskList(n.items)
                 if (!ts.length) return null
@@ -1151,7 +1294,7 @@ export default function Board() {
                 return (
                   <div
                     key={n.id}
-                    className={`bd-node ${n.group ? 'stack' : 'single'}${isOpen ? ' open' : ''}`}
+                    className={`bd-node ${n.group ? 'stack' : 'single'}${isOpen ? ' open' : ''}${picked.has(n.id) ? ' picked' : ''}`}
                     data-node={n.id}
                     data-drag="node"
                     data-id={n.id}
@@ -1237,8 +1380,24 @@ export default function Board() {
                   {meetings.map((g) => {
                     const top = M.yOf(Math.max(g.start, M.DAY_START))
                     const bottom = M.yOf(Math.min(g.start + g.dur, M.DAY_END))
+                    const isOpen = open?.type === 'meeting' && open.id === g.id
                     return (
-                      <div key={g.id} className={`bd-mtg${g.lap ? ' lap' : ''}`} style={{ top, height: Math.max(bottom - top - 2, 12) }} title={`${g.title}, ${M.fmtTime(g.start)} to ${M.fmtTime(g.start + g.dur)}`}>
+                      <div
+                        key={g.id}
+                        className={`bd-mtg${isOpen ? ' open' : ''}`}
+                        style={{
+                          top,
+                          height: Math.max(bottom - top - 2, 14),
+                          left: `calc(58% + ${g.col} * (42% / ${g.cols}))`,
+                          width: `calc(42% / ${g.cols} - 2px)`,
+                        }}
+                        title={`${g.title}, ${M.fmtTime(g.start)} to ${M.fmtTime(g.start + g.dur)}`}
+                        tabIndex={0}
+                        role="button"
+                        aria-label={`Open event ${g.title}, ${M.fmtTime(g.start)}`}
+                        onClick={clicked(() => setOpen({ type: 'meeting', id: g.id }))}
+                        onKeyDown={(e) => { if (e.key === 'Enter') setOpen({ type: 'meeting', id: g.id }) }}
+                      >
                         <span className="bd-mtt">{g.title}</span>
                       </div>
                     )
@@ -1291,8 +1450,13 @@ export default function Board() {
                   {dayKey === 'today' && nowMin > M.DAY_START && nowMin < M.DAY_END && <div className="bd-now" style={{ top: M.yOf(nowMin) }} />}
                 </div>
                 <div className="bd-quiet">
-                  {day.loading ? 'Loading the calendar.' : 'Meetings come from your calendars and cannot be moved here. Drop a task or a stack on the grid to block time, drag a block to move it, pull its top or bottom edge to stretch it. Double-click an empty time to add something there.'}
+                  {day.loading ? 'Loading the calendar.' : 'Meetings come from your calendars and cannot be moved here. Click one to see it or remove it from this day. Drop a task or a stack on the grid to block time, drag a block to move it, pull its top or bottom edge to stretch it. Double-click an empty time to add something there.'}
                 </div>
+                {day.hiddenCount > 0 && (
+                  <button type="button" className="bd-more" onClick={() => day.restoreHidden()}>
+                    {day.hiddenCount} removed from this day. Show {day.hiddenCount === 1 ? 'it' : 'them'} again
+                  </button>
+                )}
               </>
             )}
           </aside>
@@ -1361,6 +1525,87 @@ export default function Board() {
           ))}
         </aside>
       )}
+
+      {openMeeting && (() => {
+        const end = openMeeting.start + openMeeting.dur
+        const clash = day.meetings.filter((m) => m.id !== openMeeting.id && m.start < end && openMeeting.start < m.start + m.dur)
+        const mine = day.blocks.filter((b) => b.start < end && openMeeting.start < b.start + b.dur)
+        return (
+          <aside className="bd-drawer" aria-label="Event details">
+            <div className="bd-dtop">
+              <span className="bd-mono">Calendar event</span>
+              <button type="button" className="bd-linkbtn" onClick={() => setOpen(null)}>Close</button>
+            </div>
+            <h2 className="bd-dtitle">{openMeeting.title}</h2>
+            <dl className="bd-facts">
+              <dt>When</dt><dd>{M.longDate(date)}, {M.fmtTime(openMeeting.start)} to {M.fmtTime(end)}</dd>
+              <dt>Length</dt><dd>{openMeeting.dur} min</dd>
+              {clash.length > 0 && <><dt>Overlaps</dt><dd>{clash.map((m) => `${m.title} (${M.fmtTime(m.start)})`).join(', ')}</dd></>}
+              {mine.length > 0 && <><dt>Your blocks then</dt><dd>{mine.map((b) => `${b.title} (${M.fmtTime(b.start)})`).join(', ')}</dd></>}
+            </dl>
+            <div className="bd-dacts">
+              <button type="button" className="bd-btn" onClick={() => removeMeeting(openMeeting)}>Remove from my day</button>
+            </div>
+            <div className="bd-quiet">Removing hides it from this day's plan on this laptop. The event stays on your calendar. Today's calendar feed only carries the title and time, so there is no location, invite list or description to show.</div>
+          </aside>
+        )
+      })()}
+
+      {openArea && (() => {
+        const members = openArea.nodes.map((id) => nodes.find((n) => n.id === id)).filter(Boolean)
+        const all = taskList(members.flatMap((n) => n.items))
+        const todo = all.filter((t) => !t.done)
+        const count = (k) => todo.filter((t) => (t.kind ?? null) === k).length
+        return (
+          <aside className="bd-drawer" aria-label="Area view">
+            <div className="bd-dtop">
+              <span className="bd-mono">Area, {members.length} {members.length === 1 ? 'group' : 'groups'}, {all.length} tasks</span>
+              <button type="button" className="bd-linkbtn" onClick={() => setOpen(null)}>Close</button>
+            </div>
+            <input
+              key={openArea.id}
+              className="bd-gname"
+              defaultValue={openArea.name}
+              aria-label="Area name"
+              onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur() }}
+              onBlur={(e) => {
+                const v = e.target.value
+                if (v.trim() && v.trim() !== openArea.name) layoutStep('rename', (prev) => M.renameArea(prev, date, openArea.id, v))
+              }}
+            />
+            <div className="bd-asum">
+              <span className="bd-kind claude">Claude work {count('claude')}</span>
+              <span className="bd-kind deep">Deep work {count('deep')}</span>
+              <span className="bd-kind phys">Physical {count('phys')}</span>
+              <span className="bd-src">no kind yet {count(null)}</span>
+            </div>
+            <div className="bd-dacts">
+              <button type="button" className="bd-btn" onClick={() => { layoutStep('ungroup the area', (prev) => M.removeArea(prev, date, openArea.id)); setOpen(null) }}>Ungroup area</button>
+              {pushTargets.map((p) => (
+                <button key={p.id} type="button" className="bd-btn" onClick={() => push(areaKeys(openArea), p.id)}>Push to {p.label}</button>
+              ))}
+            </div>
+            {members.map((n) => (
+              <section key={n.id} className="bd-asec">
+                <div className="bd-asechead">
+                  <span className="bd-nname">{n.group ? n.name : 'Single task'}</span>
+                  <button type="button" className="bd-textbtn" onClick={() => layoutStep('take out of the area', (prev) => M.dropFromArea(prev, date, openArea.id, n.id))}>Take out of {openArea.name}</button>
+                </div>
+                {taskList(n.items).map((t) => (
+                  <ItemRow
+                    key={t.key}
+                    rowId={t.key}
+                    title={t.title}
+                    done={t.done}
+                    onTick={() => tickTask(t.key)}
+                    {...itemProps(t.key, n.group ? n.name : openArea.name, n.items)}
+                  />
+                ))}
+              </section>
+            ))}
+          </aside>
+        )
+      })()}
 
       {openBlock && (() => {
         const its = day.itemsByBlock.get(openBlock.id) ?? []
