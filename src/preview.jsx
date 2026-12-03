@@ -39,7 +39,7 @@ const SCHED_BLOCK = {
 
 const PLACED = [
   BLOCK,
-  { id: 'b2', type: 'meeting', hour: 10, duration: 60, title: 'SGS Projects — Global Tracking Weekly Call' },
+  { id: 'b2', type: 'meeting', hour: 10, duration: 60, title: 'Weekly project call' },
   SCHED_BLOCK,
 ]
 
@@ -51,18 +51,18 @@ const SCHED_SEED = [
   step('s1', 0, 'Draft the renewal outline', 30),
   step('s2', 1, 'Pull Q3 numbers from the tracker', 15, { source: 'course', cpTaskId: 't2' }),
   step('s3', 2, 'Write section 2', 25),
-  step('s4', 3, 'Send to Jason for a read', null),
+  step('s4', 3, 'Send to a teammate for a read', null),
 ]
 
 const SEED = [
   { id: 'i1', blockId: 'b1', position: 0, source: 'manual', cpTaskId: null,
-    label: 'Respond to the lawyers (particularly Sophie)', done: false,
+    label: 'Reply to the vendor about the contract', done: false,
     recurringKey: null, estMinutes: 30, startedAt: new Date(Date.now() - 41 * 60 * 1000).toISOString(), elapsedSeconds: 0 },
   { id: 'i2', blockId: 'b1', position: 1, source: 'manual', cpTaskId: null,
-    label: 'Look into renewals — hit up ML and Jason', done: false,
+    label: 'Look into renewals with the account team', done: false,
     recurringKey: null, estMinutes: null, startedAt: null, elapsedSeconds: 0 },
   { id: 'i3', blockId: 'b1', position: 2, source: 'course', cpTaskId: 't9',
-    label: 'Review the SGS Global Tracker items', done: false,
+    label: 'Review the rollout tracker items', done: false,
     recurringKey: null, estMinutes: 15, startedAt: null, elapsedSeconds: 0 },
   { id: 'i4', blockId: 'b1', position: 3, source: 'manual', cpTaskId: null,
     label: 'Meeting updates and review', done: true,
@@ -79,7 +79,7 @@ const PILLAR_FIXTURE = {
   name: 'Arrow',
   projects: [
     {
-      id: 'p1', name: 'SGS CRM Global', meta: 'active', dueDate: '2026-09-11',
+      id: 'p1', name: 'Global Rollout', meta: 'active', dueDate: '2026-09-11',
       outcome: 'Tracker current through the weekly call',
       tasks: [
         { id: 't1', label: 'Draft EMEA drop-in comments', status: 'now', doDate: '2026-09-09' },
@@ -88,10 +88,10 @@ const PILLAR_FIXTURE = {
       ],
     },
     {
-      id: 'p2', name: 'CSA Program', meta: 'active', dueDate: null, outcome: null,
+      id: 'p2', name: 'Partner Program', meta: 'active', dueDate: null, outcome: null,
       tasks: [
-        { id: 't8', label: 'Send the CSA kickoff agenda', status: 'now', doDate: null },
-        { id: 't9', label: 'Review the SGS Global Tracker items', status: 'icebox', doDate: null },
+        { id: 't8', label: 'Send the partner kickoff agenda', status: 'now', doDate: null },
+        { id: 't9', label: 'Review the rollout tracker items', status: 'icebox', doDate: null },
       ],
     },
   ],

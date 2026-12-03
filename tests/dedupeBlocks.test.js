@@ -13,12 +13,12 @@ const block = (hour, title, extra = {}) => ({
 describe('dedupeBlocks', () => {
   it('collapses rows sharing a start hour and title', () => {
     const out = dedupeBlocks([
-      block(10, 'SGS CRM Daily Standup Call', { tag: 'a' }),
-      block(10, 'SGS CRM Daily Standup Call', { tag: 'b' }),
-      block(10, 'SGS CRM Daily Standup Call', { tag: 'c' }),
+      block(10, 'Daily Standup Call', { tag: 'a' }),
+      block(10, 'Daily Standup Call', { tag: 'b' }),
+      block(10, 'Daily Standup Call', { tag: 'c' }),
     ])
     expect(out).toHaveLength(1)
-    expect(out[0].id).toBe('10-SGS CRM Daily Standup Call-a')
+    expect(out[0].id).toBe('10-Daily Standup Call-a')
   })
 
   it('keeps the first occurrence, not the last', () => {

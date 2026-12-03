@@ -48,7 +48,7 @@ function formatProjectDue(iso) {
 // ─────────────────────────── block-level pomodoro ───────────────────────────
 // Unchanged from the old surface. Times the BLOCK; the per-item stopwatch below
 // times one thing. They are independent on purpose — a 25-minute focus push and
-// "how long does the Maggetti post actually take" are different questions.
+// "how long does the weekly post actually take" are different questions.
 
 function FocusTimer() {
   const [seconds, setSeconds] = React.useState(25 * 60)

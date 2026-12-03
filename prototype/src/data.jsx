@@ -57,7 +57,7 @@ const PILLARS = [
     ],
     projects: [
       { id: 'p-morocco', name: 'Morocco onboarding', meta: 'this week', tasks: [
-        { id: 't1', label: 'Confirm Casablanca lease terms with Cedric', est: '15m' },
+        { id: 't1', label: 'Confirm lease terms with the landlord', est: '15m' },
         { id: 't2', label: 'Draft Q3 onboarding plan for Sarah',          est: '45m' },
       ]},
       { id: 'p-drane',   name: 'Drane partnership', meta: 'in flight', tasks: [
@@ -128,11 +128,11 @@ const PLACED_BLOCKS = [
 
 const SUGGESTIONS = [
   { hour: 13, text: '"Amex statement review · 25 min"',     pillar: 'life' },
-  { hour: 16, text: '"Casablanca lease — 6 days waiting"', pillar: 'arrow' },
+  { hour: 16, text: '"Lease terms — 6 days waiting"', pillar: 'arrow' },
 ];
 
 const OPEN_TASKS = [
-  { id: 'ot1', pillar: 'arrow', label: 'Confirm Casablanca lease terms with Cedric', est: '15m' },
+  { id: 'ot1', pillar: 'arrow', label: 'Confirm lease terms with the landlord', est: '15m' },
   { id: 'ot2', pillar: 'arrow', label: 'Reply to Sarah re: Q3 onboarding plan',      est: '10m' },
   { id: 'ot3', pillar: 'life',  label: 'Reply to Mom about June',                    est: '5m'  },
   { id: 'ot4', pillar: 'sunny', label: 'Season the steel before this weekend',       est: '20m' },
@@ -172,7 +172,7 @@ const TOMORROW = {
     { pillar: 'life',  label: 'Block: Admin batch',             detail: '30m'    },
   ],
   triageQueue: [
-    { pillar: 'arrow', count: 6, sample: 'Send Cedric the lease draft' },
+    { pillar: 'arrow', count: 6, sample: 'Send the landlord the lease draft' },
     { pillar: 'sunny', count: 2, sample: 'Bounce Track 1 rough mix'    },
     { pillar: 'life',  count: 3, sample: 'Dentist follow-up'           },
     { pillar: 'open',  count: 1, sample: 'Pay quarterly tax estimate'  },
