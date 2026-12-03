@@ -38,7 +38,7 @@ function fromRow(r) {
 }
 
 // Stable slug for a recurring item. Punctuation and case are dropped so
-// "Maggetti posts" and "Maggetti Posts." share one history.
+// "Weekly posts" and "Weekly Posts." share one history.
 export function recurringKey(label) {
   return (label || '')
     .toLowerCase()

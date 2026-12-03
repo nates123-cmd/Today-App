@@ -3,12 +3,12 @@ import { recurringKey, liveElapsed, fmtDuration } from '../src/lib/useBlockItems
 
 describe('recurringKey', () => {
   it('slugs a label', () => {
-    expect(recurringKey('Maggetti posts')).toBe('maggetti-posts')
+    expect(recurringKey('Weekly posts')).toBe('weekly-posts')
   })
 
   it('is stable across casing and punctuation, so a wording tweak does not orphan the history', () => {
-    expect(recurringKey('Maggetti Posts.')).toBe('maggetti-posts')
-    expect(recurringKey('  maggetti   posts  ')).toBe('maggetti-posts')
+    expect(recurringKey('Weekly Posts.')).toBe('weekly-posts')
+    expect(recurringKey('  weekly   posts  ')).toBe('weekly-posts')
   })
 
   it('does not leave leading or trailing separators', () => {

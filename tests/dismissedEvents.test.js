@@ -51,7 +51,7 @@ describe('eventKey', () => {
   })
 
   it('separates different meetings that start at the same time', () => {
-    const a = block({ hour: 11.5, title: 'SGS User Story Daily Sync' })
+    const a = block({ hour: 11.5, title: 'Story Daily Sync' })
     const b = block({ hour: 11.5, title: '[External] Arrow - Accenture Weekly' })
     expect(eventKey(a)).not.toBe(eventKey(b))
   })
@@ -66,10 +66,10 @@ describe('eventKey', () => {
 
 describe('filterDismissed', () => {
   it('removes only the dismissed event', () => {
-    const keep = block({ hour: 10, title: 'SGS CRM Daily Standup Call' })
+    const keep = block({ hour: 10, title: 'Daily Standup Call' })
     const drop = block({ hour: 9, title: 'Rev Ops Team Meeting' })
     const out = filterDismissed([keep, drop], new Set([eventKey(drop)]))
-    expect(out.map((b) => b.title)).toEqual(['SGS CRM Daily Standup Call'])
+    expect(out.map((b) => b.title)).toEqual(['Daily Standup Call'])
   })
 
   it('still hides the meeting after the Shortcut re-ingests it under a new id', () => {
