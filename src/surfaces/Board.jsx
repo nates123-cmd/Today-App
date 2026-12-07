@@ -28,6 +28,18 @@ const FOLD_KEY = 'today.board.fold'
 const STATUS_RANK = { now: 0, next: 1, in_progress: 2, open: 3, icebox: 4, waiting: 5 }
 const LENGTHS = [30, 45, 60, 90, 120]
 
+// The side panel leads with what matters today: Course+ "In focus now" first,
+// then anything due today or overdue, then Next, then the rest.
+const cpDue = (t) => (t.doDate ? String(t.doDate).slice(0, 10) : null)
+const cpDueToday = (t, today) => { const d = cpDue(t); return !!d && d <= today }
+const cpDueLabel = (d, today) => {
+  if (d === today) return 'due today'
+  const late = -daysFromToday(d, new Date(today + 'T00:00:00'))
+  return late === 1 ? '1 day late' : `${late} days late`
+}
+const cpRank = (t, today) =>
+  t.status === 'now' || t.status === 'in_progress' ? 0 : cpDueToday(t, today) ? 1 : t.status === 'next' ? 2 : 3
+
 function loadFold() {
   try {
     return { rem: false, cp: false, cal: false, ...JSON.parse(localStorage.getItem(FOLD_KEY) || '{}') }
@@ -170,13 +182,19 @@ export default function Board() {
     for (const pl of course.pillars) {
       for (const p of pl.projects ?? []) {
         const tasks = [...(p.tasks ?? [])].sort(
-          (a, b) => (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9) || (a.sort ?? 0) - (b.sort ?? 0)
+          (a, b) =>
+            cpRank(a, today) - cpRank(b, today) ||
+            (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9) ||
+            (cpDue(a) || '9999').localeCompare(cpDue(b) || '9999') ||
+            (a.sort ?? 0) - (b.sort ?? 0)
         )
-        out.push({ id: p.id, name: p.name, pillar: pl.id === 'arrow' ? 'arrow' : pl.id, tasks })
+        out.push({ id: p.id, name: p.name, pillar: pl.id === 'arrow' ? 'arrow' : pl.id, tasks, top: tasks.length ? cpRank(tasks[0], today) : 9 })
       }
     }
-    return out
-  }, [course.pillars])
+    // Projects holding something in focus now or due today float up; the
+    // order Course+ gives is kept otherwise (stable sort).
+    return out.sort((a, b) => Math.min(a.top, 2) - Math.min(b.top, 2))
+  }, [course.pillars, today])
 
   const workWords = useMemo(() => {
     const words = new Set()
@@ -211,7 +229,7 @@ export default function Board() {
     for (const p of projects) {
       for (const t of p.tasks) {
         const key = `c:${t.id}`
-        m.set(key, { key, src: 'cp', id: t.id, title: t.label, proj: p.name, projId: p.id, status: t.status, done: false, pillar: p.pillar, kind: kindOf(key, t.label) })
+        m.set(key, { key, src: 'cp', id: t.id, title: t.label, proj: p.name, projId: p.id, status: t.status, cpDue: cpDue(t), done: false, pillar: p.pillar, kind: kindOf(key, t.label) })
       }
     }
     for (const [key, t] of cpDone) if (!m.has(key)) m.set(key, { ...t, done: true })
@@ -804,7 +822,7 @@ export default function Board() {
   // attached once.
 
   const shownTasks = (p) => {
-    const focus = p.tasks.filter((t) => t.status === 'now' || t.status === 'next')
+    const focus = p.tasks.filter((t) => cpRank(t, today) <= 2)
     if (expanded.has(p.id)) return p.tasks
     return focus.length ? focus : p.tasks.slice(0, 3)
   }
@@ -1151,7 +1169,8 @@ export default function Board() {
         <span className="bd-mt">{t.title}</span>
         {!t.done && t.late > 0 && <span className="bd-src">{t.late === 1 ? '1 day late' : `${t.late} days late`}</span>}
         {!t.done && t.src === 'pending' && <span className="bd-src">syncing</span>}
-        {!t.done && t.src === 'cp' && (t.status === 'now' || t.status === 'next') && !tag && <span className="bd-tag">{t.status}</span>}
+        {!t.done && t.src === 'cp' && (t.status === 'now' || t.status === 'in_progress' || t.status === 'next') && !tag && <span className="bd-tag">{t.status === 'next' ? 'next' : 'now'}</span>}
+        {!t.done && t.src === 'cp' && t.cpDue && t.cpDue <= today && !tag && <span className="bd-src">{cpDueLabel(t.cpDue, today)}</span>}
         {t.done
           ? <span className="bd-src">{t.src === 'cp' ? 'done in Course+' : 'ticked in Reminders'}</span>
           : tag
