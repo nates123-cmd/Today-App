@@ -80,6 +80,9 @@ body.bd-resizing, body.bd-resizing * { cursor: ns-resize !important; }
 .bd-mrow, .bd-phead { display: flex; align-items: baseline; gap: 8px; padding: 7px 2px; border-bottom: 1px solid var(--divider); }
 .bd-mrow[data-drag], .bd-phead[data-drag] { cursor: grab; }
 .bd-mrow.sub { padding-left: 14px; }
+.bd-cphead { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 16px 2px 4px; border-bottom: 1px solid var(--divider-strong); }
+.bd-cphead .bd-mono { color: var(--ink-secondary); }
+.bd-mproj { display: block; font-size: 11.5px; color: var(--ink-tertiary); margin-top: 1px; }
 .bd-mt { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 13.5px; }
 .bd-mrow.on .bd-mt { color: var(--ink-tertiary); }
 .bd-mrow.done .bd-mt { text-decoration: line-through; color: var(--ink-tertiary); }

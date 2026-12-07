@@ -134,6 +134,14 @@ export function sectionOf(dueISO, now = new Date()) {
   return null
 }
 
+// The Sunday that ends the week holding `todayISO`, as YYYY-MM-DD (local).
+export function endOfWeekISO(todayISO) {
+  const d = new Date(todayISO + 'T00:00:00')
+  d.setDate(d.getDate() + ((7 - d.getDay()) % 7))
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
 // The dates a task can be pushed to.
 export function pushDates(now = new Date()) {
   const dow = now.getDay()

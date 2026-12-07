@@ -37,8 +37,16 @@ const cpDueLabel = (d, today) => {
   const late = -daysFromToday(d, new Date(today + 'T00:00:00'))
   return late === 1 ? '1 day late' : `${late} days late`
 }
+const isNowStatus = (s) => s === 'now' || s === 'in_progress'
+// The Open list under "In focus now", as Course+ files it (Now tasks excluded).
+const CP_OPEN = [
+  { id: 'today', label: 'Today', test: (t, today) => cpDueToday(t, today) },
+  { id: 'week', label: 'This week', test: (t, today) => { const d = cpDue(t); return !!d && d <= M.endOfWeekISO(today) } },
+  { id: 'next', label: 'Next', test: (t) => t.status === 'next' },
+  { id: 'waiting', label: 'Waiting', test: (t) => t.status === 'waiting' },
+]
 const cpRank = (t, today) =>
-  t.status === 'now' || t.status === 'in_progress' ? 0 : cpDueToday(t, today) ? 1 : t.status === 'next' ? 2 : 3
+  isNowStatus(t.status) ? 0 : cpDueToday(t, today) ? 1 : t.status === 'next' ? 2 : 3
 
 function loadFold() {
   try {
@@ -134,6 +142,7 @@ export default function Board() {
   const [remFilter, setRemFilter] = useState(dayKey)
   const [fold, setFold] = useState(loadFold)
   const [expanded, setExpanded] = useState(() => new Set())
+  const [cpFilter, setCpFilter] = useState('today')
   const [open, setOpen] = useState(null) // { type: 'node' | 'block', id }
   const [focusName, setFocusName] = useState(false)
   const [toast, setToast] = useState(null)
@@ -823,10 +832,19 @@ export default function Board() {
   // The handlers read the latest props through `live` so the listeners are
   // attached once.
 
+  const focusGroups = projects.map((p) => ({ p, now: p.tasks.filter((t) => isNowStatus(t.status)) })).filter((g) => g.now.length)
+  const cpOpenOf = (id) => {
+    const f = CP_OPEN.find((x) => x.id === id)
+    const out = []
+    for (const p of projects) for (const t of p.tasks) if (!isNowStatus(t.status) && f.test(t, today)) out.push({ t, p })
+    return out.sort((a, b) => (cpDue(a.t) || '9999').localeCompare(cpDue(b.t) || '9999'))
+  }
+  const cpOpen = cpOpenOf(cpFilter)
+
   const shownTasks = (p) => {
-    const focus = p.tasks.filter((t) => cpRank(t, today) <= 2)
-    if (expanded.has(p.id)) return p.tasks
-    return focus.length ? focus : p.tasks.slice(0, 3)
+    // Now tasks sit in "In focus now" above, so the project list skips them.
+    const rest = p.tasks.filter((t) => !isNowStatus(t.status))
+    return expanded.has(p.id) ? rest : rest.slice(0, 3)
   }
 
   const live = useRef({})
@@ -1161,17 +1179,17 @@ export default function Board() {
     return w.type === 'block' ? `on ${there}calendar` : there ? `on ${there}board` : 'on board'
   }
 
-  const menuRow = (t, sub) => {
+  const menuRow = (t, sub, projName) => {
     const tag = whereTag(t.key)
     const free = !t.done && !tag
     return (
       <div key={t.key} className={`bd-mrow${sub ? ' sub' : ''}${tag ? ' on' : ''}${t.done ? ' done' : ''}`} {...(free ? { 'data-drag': 'mtask', 'data-id': t.key } : {})}>
         <button type="button" className="bd-check" aria-pressed={t.done} aria-label={`Done: ${t.title}`} onClick={() => tickTask(t.key)} />
         <Dot pillar={t.pillar} />
-        <span className="bd-mt">{t.title}</span>
+        <span className="bd-mt">{t.title}{projName && <span className="bd-mproj">{projName}</span>}</span>
         {!t.done && t.late > 0 && <span className="bd-src">{t.late === 1 ? '1 day late' : `${t.late} days late`}</span>}
         {!t.done && t.src === 'pending' && <span className="bd-src">syncing</span>}
-        {!t.done && t.src === 'cp' && (t.status === 'now' || t.status === 'in_progress' || t.status === 'next') && !tag && <span className="bd-tag">{t.status === 'next' ? 'next' : 'now'}</span>}
+        {!t.done && t.src === 'cp' && t.status === 'next' && !tag && <span className="bd-tag">next</span>}
         {!t.done && t.src === 'cp' && t.cpDue && t.cpDue <= today && !tag && <span className="bd-src">{cpDueLabel(t.cpDue, today)}</span>}
         {t.done
           ? <span className="bd-src">{t.src === 'cp' ? 'done in Course+' : 'ticked in Reminders'}</span>
@@ -1260,15 +1278,48 @@ export default function Board() {
             <div>
               <h2>
                 <button type="button" className="bd-fold" aria-expanded={!fold.cp} onClick={() => setFold((f) => ({ ...f, cp: !f.cp }))}><Caret folded={fold.cp} />Course+</button>
-                <span className="bd-src">{projects.length} active</span>
+                <span className="bd-src">{focusGroups.reduce((n, g) => n + g.now.length, 0)} in focus · {projects.length} active</span>
               </h2>
               {!fold.cp && (
                 <>
                   {course.loading && !projects.length && <div className="bd-quiet">Loading projects.</div>}
+
+                  <div className="bd-cphead"><span className="bd-mono">In focus now</span><span className="bd-src">{focusGroups.reduce((n, g) => n + g.now.length, 0)} pulled across {focusGroups.length} {focusGroups.length === 1 ? 'project' : 'projects'}</span></div>
+                  {!course.loading && !focusGroups.length && <div className="bd-quiet">Nothing pulled into Now in Course+.</div>}
+                  {focusGroups.map(({ p, now }) => {
+                    const free = now.filter((t) => !where.has(`c:${t.id}`))
+                    return (
+                      <div key={p.id}>
+                        <div className="bd-phead">
+                          <Dot pillar={p.pillar} />
+                          <span className="bd-pn">{p.name}</span>
+                          <span className="bd-src">{now.length} in Now</span>
+                          {free.length > 0 && (
+                            <button type="button" className="bd-plus" title="Put these on the board as one group" aria-label={`Put ${p.name} focus on the board`} onClick={() => place(free.map((t) => `c:${t.id}`), null, { group: true, name: p.name })}>+</button>
+                          )}
+                        </div>
+                        {now.map((t) => tasks.get(`c:${t.id}`)).filter(Boolean).map((t) => menuRow(t, true))}
+                      </div>
+                    )
+                  })}
+
+                  <div className="bd-cphead"><span className="bd-mono">Open</span><span className="bd-src">{cpOpen.length} shown</span></div>
+                  <div className="bd-chips">
+                    {CP_OPEN.map((f) => (
+                      <button key={f.id} type="button" className="bd-fchip" aria-pressed={cpFilter === f.id} onClick={() => setCpFilter(f.id)}>
+                        {f.label} {cpOpenOf(f.id).length}
+                      </button>
+                    ))}
+                  </div>
+                  {cpOpen.length
+                    ? cpOpen.map(({ t, p }) => tasks.get(`c:${t.id}`) && menuRow(tasks.get(`c:${t.id}`), false, p.name))
+                    : <div className="bd-quiet">Nothing {CP_OPEN.find((f) => f.id === cpFilter).label.toLowerCase()} outside Now.</div>}
+
+                  <div className="bd-cphead"><span className="bd-mono">All projects</span><span className="bd-src">{projects.length}</span></div>
                   {projects.map((p) => {
                     const shown = shownTasks(p)
                     const free = shown.filter((t) => !where.has(`c:${t.id}`))
-                    const hidden = p.tasks.length - shown.length
+                    const hidden = p.tasks.filter((t) => !isNowStatus(t.status)).length - shown.length
                     return (
                       <div key={p.id}>
                         <div className="bd-phead" {...(free.length ? { 'data-drag': 'mproj', 'data-id': p.id } : {})}>

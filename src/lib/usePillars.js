@@ -1,3 +1,4 @@
+import { todayISO } from './day.js'
 import { useCallback, useEffect, useState } from 'react'
 import { supabase } from './supabase'
 import { useVisibilityKey } from './useVisibilityKey'
@@ -44,6 +45,11 @@ const HIDDEN_STATUSES = new Set(['done', 'dropped', 'archived', 'triage'])
 function cpTaskToStatus(t) {
   if (t.done) return 'done'
   if (t.task_status === 'now' || t.priority === 1) return 'now'
+  // Course+ parks a Now task pushed to a later day as 'deferred' and pulls it
+  // back into Now on its due date, but only when Course+ itself is opened.
+  // Apply the same rule here so Today does not miss it on a morning Course+
+  // has not been opened yet.
+  if (t.task_status === 'deferred') return t.due_date && String(t.due_date).slice(0, 10) <= todayISO() ? 'now' : 'icebox'
   if (t.task_status === 'waiting' || t.waiting) return 'waiting'
   if (t.task_status === 'in-progress') return 'in_progress' // legacy, no writer
   if (t.next || t.task_status === 'next') return 'next'
