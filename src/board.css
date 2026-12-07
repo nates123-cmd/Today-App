@@ -188,6 +188,8 @@ body.bd-resizing, body.bd-resizing * { cursor: ns-resize !important; }
 .bd-mtt { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bd-calinput { position: absolute; left: 44px; right: 0; height: 22px; z-index: 5; background: var(--bg-surface); border: 1px solid var(--accent); border-radius: var(--bd-radius); color: var(--ink-primary); font: inherit; font-size: 12.5px; padding: 0 7px; }
 .bd-calinput:focus { outline: none; }
+.bd-caldraft { position: absolute; left: 44px; width: calc(58% - 50px); z-index: 4; border: 1px dashed var(--accent); border-radius: var(--bd-radius); background: color-mix(in srgb, var(--accent) 14%, transparent); pointer-events: none; display: flex; align-items: flex-end; padding: 0 6px 2px; overflow: hidden; }
+.bd-grid { cursor: cell; }
 .bd-now { position: absolute; left: 38px; right: 0; border-top: 1.5px solid var(--accent); z-index: 3; pointer-events: none; }
 .bd-dropline { position: absolute; left: 44px; right: 0; border-top: 1.5px dashed var(--accent); z-index: 4; pointer-events: none; font-family: var(--font-mono); font-size: 10.5px; color: var(--accent); padding: 1px 0 0 4px; }
 

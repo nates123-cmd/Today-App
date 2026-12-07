@@ -143,7 +143,9 @@ export default function Board() {
   const [spot, setSpot] = useState(null) // { x, y } for a task typed straight into the open space
   const [picked, setPicked] = useState(() => new Set()) // node ids caught by the last box-select
   const [areaRects, setAreaRects] = useState({}) // area id -> the box drawn around its groups
-  const [calSpot, setCalSpot] = useState(null) // start minute of a block being typed straight onto the calendar
+  // A block being made straight on the calendar: { start, dur, drawing }.
+  // `drawing` is true while the pointer is still down and dragging out the length.
+  const [calSpot, setCalSpot] = useState(null)
   const [nowMin, setNowMin] = useState(() => new Date().getHours() * 60 + new Date().getMinutes())
 
   const tableRef = useRef(null)
@@ -752,21 +754,21 @@ export default function Board() {
   }
 
   // Something typed straight onto the calendar: a block at that time, named as
-  // typed, half an hour long to start. It is a block and nothing else. It does
+  // typed, as long as it was dragged out (half an hour for a plain click). It is a block and nothing else. It does
   // not create a reminder, so it shows on the phone's day grid but not in Apple
   // Reminders. Tasks can be dropped into it afterwards.
-  const addBlock = async (title, start) => {
+  const addBlock = async (title, start, dur = 30) => {
     const d = day
     const step = begin('add a block')
     const res = await d.createBlock({
       title,
       pillar: M.guessDom(title, workWords) === 'work' ? 'arrow' : 'life',
       start,
-      dur: 30,
+      dur,
     })
     if (!res) return say('Could not save the block. Nothing was changed.')
     step.extras.push(() => d.deleteBlock(res.id))
-    say(`Added ${M.fmtTime(start)} to ${M.fmtTime(start + 30)}. Pull the bottom edge to make it longer.`)
+    say(`Added ${M.fmtTime(start)} to ${M.fmtTime(start + dur)}. Pull an edge to change it.`)
   }
 
   const addCourseTask = async (project, title) => {
@@ -1452,13 +1454,44 @@ export default function Board() {
                   className="bd-grid"
                   ref={gridRef}
                   style={{ height: gridHeight }}
-                  onDoubleClick={(e) => {
-                    // Empty time only: the grid itself or an hour line, never a block or a meeting.
+                  onPointerDown={(e) => {
+                    // Click on empty time to make a block there; press and drag
+                    // down (or up) to draw its length. Empty time only: the grid
+                    // itself or an hour line, never a block or a meeting.
+                    if (e.button !== 0) return
                     if (e.target !== gridRef.current && !e.target.closest('.bd-hr')) return
-                    const y = e.clientY - gridRef.current.getBoundingClientRect().top
-                    // The half hour the pointer is in, not the nearest one.
-                    const start = M.DAY_START + Math.floor((y / M.HOUR_PX) * 2) * 30
-                    setCalSpot(Math.max(M.DAY_START, Math.min(start, M.DAY_END - 30)))
+                    const grid = gridRef.current
+                    const minAt = (cy) => M.DAY_START + ((cy - grid.getBoundingClientRect().top) / M.HOUR_PX) * 60
+                    const clamp = (m) => Math.max(M.DAY_START, Math.min(m, M.DAY_END))
+                    // A click lands on the half hour the pointer is in, not the nearest one.
+                    const anchor = clamp(M.DAY_START + Math.floor(((minAt(e.clientY) - M.DAY_START) / 60) * 2) * 30)
+                    const sy = e.clientY
+                    let dragged = false
+                    let spot = { start: Math.min(anchor, M.DAY_END - 30), dur: 30, drawing: true }
+                    e.preventDefault()
+                    grid.setPointerCapture?.(e.pointerId)
+                    const onMove = (ev) => {
+                      if (!dragged && Math.abs(ev.clientY - sy) < 5) return
+                      dragged = true
+                      const at = clamp(minAt(ev.clientY))
+                      // Snap to quarter hours; at least 15 minutes either way.
+                      const a = Math.round(minAt(sy) / 15) * 15
+                      const b = Math.round(at / 15) * 15
+                      const start = clamp(Math.min(a, b))
+                      const end = clamp(Math.max(a, b, start + 15))
+                      spot = { start, dur: Math.max(15, end - start), drawing: true }
+                      setCalSpot(spot)
+                    }
+                    const onUp = () => {
+                      grid.removeEventListener('pointermove', onMove)
+                      grid.removeEventListener('pointerup', onUp)
+                      grid.removeEventListener('pointercancel', onUp)
+                      setCalSpot({ ...spot, drawing: false })
+                    }
+                    grid.addEventListener('pointermove', onMove)
+                    grid.addEventListener('pointerup', onUp)
+                    grid.addEventListener('pointercancel', onUp)
+                    setCalSpot(spot)
                   }}
                 >
                   {Array.from({ length: (M.DAY_END - M.DAY_START) / 60 }, (_, i) => M.DAY_START + i * 60).map((m) => (
@@ -1520,19 +1553,24 @@ export default function Board() {
                     )
                   })}
                   {calSpot != null && (
+                    <div className="bd-caldraft" style={{ top: M.yOf(calSpot.start), height: M.yOf(calSpot.start + calSpot.dur) - M.yOf(calSpot.start) - 2 }}>
+                      <span className="bd-src">{M.fmtTime(calSpot.start)} to {M.fmtTime(calSpot.start + calSpot.dur)}</span>
+                    </div>
+                  )}
+                  {calSpot != null && !calSpot.drawing && (
                     <input
                       className="bd-calinput"
-                      style={{ top: M.yOf(calSpot) }}
+                      style={{ top: M.yOf(calSpot.start) }}
                       autoFocus
-                      placeholder={`${M.fmtTime(calSpot)}, what is it?`}
-                      aria-label={`New block at ${M.fmtTime(calSpot)}`}
+                      placeholder={`${M.fmtTime(calSpot.start)} to ${M.fmtTime(calSpot.start + calSpot.dur)}, what is it?`}
+                      aria-label={`New block at ${M.fmtTime(calSpot.start)}`}
                       onKeyDown={(e) => {
                         if (e.key === 'Escape') { e.stopPropagation(); setCalSpot(null) }
                         if (e.key === 'Enter') {
                           const v = e.target.value.trim()
-                          const start = calSpot
+                          const { start, dur } = calSpot
                           setCalSpot(null)
-                          if (v) addBlock(v, start)
+                          if (v) addBlock(v, start, dur)
                         }
                       }}
                       onBlur={() => setCalSpot(null)}
@@ -1541,7 +1579,7 @@ export default function Board() {
                   {dayKey === 'today' && nowMin > M.DAY_START && nowMin < M.DAY_END && <div className="bd-now" style={{ top: M.yOf(nowMin) }} />}
                 </div>
                 <div className="bd-quiet">
-                  {day.loading ? 'Loading the calendar.' : 'Meetings come from your calendars and cannot be moved here. Click one to see it or remove it from this day. Drop a task or a stack on the grid to block time, drag a block to move it, pull its top or bottom edge to stretch it. Double-click an empty time to add something there.'}
+                  {day.loading ? 'Loading the calendar.' : 'Meetings come from your calendars and cannot be moved here. Click one to see it or remove it from this day. Drop a task or a stack on the grid to block time, drag a block to move it, pull its top or bottom edge to stretch it. Click an empty time to add something there, or drag down to set how long.'}
                 </div>
                 {day.hiddenCount > 0 && (
                   <button type="button" className="bd-more" onClick={() => day.restoreHidden()}>
