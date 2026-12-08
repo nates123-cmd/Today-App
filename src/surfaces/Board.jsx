@@ -30,15 +30,20 @@ const LENGTHS = [30, 45, 60, 90, 120]
 
 // The side panel leads with what matters today: Course+ "In focus now" first,
 // then anything due today or overdue, then Next, then the rest.
-const cpDue = (t) => (t.doDate ? String(t.doDate).slice(0, 10) : null)
+const cpDue = (t) => (t.doDate ? String(t.doDate).slice(0, 10) : t.cpDue ?? null)
 const cpDueToday = (t, today) => { const d = cpDue(t); return !!d && d <= today }
 const cpDueLabel = (d, today) => {
   if (d === today) return 'due today'
   const late = -daysFromToday(d, new Date(today + 'T00:00:00'))
   return late === 1 ? '1 day late' : `${late} days late`
 }
-const isNowStatus = (s) => s === 'now' || s === 'in_progress'
-// The Open list under "In focus now", as Course+ files it (Now tasks excluded).
+// Now is decided against the Board's live date, not the date the tasks were
+// fetched on: a Course+ 'deferred' task joins Now on its due date, and the
+// Board is often left open overnight.
+const isNowTask = (t, today) => (t.deferred ? cpDueToday(t, today) : t.status === 'now' || t.status === 'in_progress')
+// The Open list under "In focus now" (Now tasks excluded). Like Course+'s own
+// chips these overlap: a task due today also counts in This week, and a Next
+// task with a date counts under its date too.
 const CP_OPEN = [
   { id: 'today', label: 'Today', test: (t, today) => cpDueToday(t, today) },
   { id: 'week', label: 'This week', test: (t, today) => { const d = cpDue(t); return !!d && d <= M.endOfWeekISO(today) } },
@@ -46,7 +51,7 @@ const CP_OPEN = [
   { id: 'waiting', label: 'Waiting', test: (t) => t.status === 'waiting' },
 ]
 const cpRank = (t, today) =>
-  isNowStatus(t.status) ? 0 : cpDueToday(t, today) ? 1 : t.status === 'next' ? 2 : 3
+  isNowTask(t, today) ? 0 : cpDueToday(t, today) ? 1 : t.status === 'next' ? 2 : 3
 
 function loadFold() {
   try {
@@ -240,7 +245,7 @@ export default function Board() {
     for (const p of projects) {
       for (const t of p.tasks) {
         const key = `c:${t.id}`
-        m.set(key, { key, src: 'cp', id: t.id, title: t.label, proj: p.name, projId: p.id, status: t.status, cpDue: cpDue(t), done: false, pillar: p.pillar, kind: kindOf(key, t.label) })
+        m.set(key, { key, src: 'cp', id: t.id, title: t.label, proj: p.name, projId: p.id, status: t.status, deferred: !!t.deferred, cpDue: cpDue(t), done: false, pillar: p.pillar, kind: kindOf(key, t.label) })
       }
     }
     for (const [key, t] of cpDone) if (!m.has(key)) m.set(key, { ...t, done: true })
@@ -711,7 +716,7 @@ export default function Board() {
     // "not done" patch would drop a Now task into the Icebox.
     let ok = true
     if (next) ok = await setCourseTaskDone(t.id, true)
-    else await course.updateTaskStatus(t.id, t.status)
+    else await course.updateTaskStatus(t.id, t.deferred ? 'deferred' : t.status)
     await course.refresh()
     say(ok ? (next ? 'Done in Course+.' : 'Reopened in Course+.') : 'Course+ did not accept that. Check your connection.')
   }
@@ -832,18 +837,24 @@ export default function Board() {
   // The handlers read the latest props through `live` so the listeners are
   // attached once.
 
-  const focusGroups = projects.map((p) => ({ p, now: p.tasks.filter((t) => isNowStatus(t.status)) })).filter((g) => g.now.length)
+  // A Now task ticked this session stays in its focus group as a done row, so
+  // its reopen is where it was ticked (and not under All projects).
+  const tickedNow = (p) => [...cpDone.values()].filter((t) => t.projId === p.id && isNowTask(t, today) && !p.tasks.some((x) => x.id === t.id))
+  const focusGroups = projects
+    .map((p) => ({ p, now: p.tasks.filter((t) => isNowTask(t, today)), ticked: tickedNow(p) }))
+    .filter((g) => g.now.length || g.ticked.length)
+  const focusOf = (p) => p.tasks.filter((t) => isNowTask(t, today))
   const cpOpenOf = (id) => {
     const f = CP_OPEN.find((x) => x.id === id)
     const out = []
-    for (const p of projects) for (const t of p.tasks) if (!isNowStatus(t.status) && f.test(t, today)) out.push({ t, p })
+    for (const p of projects) for (const t of p.tasks) if (!isNowTask(t, today) && f.test(t, today)) out.push({ t, p })
     return out.sort((a, b) => (cpDue(a.t) || '9999').localeCompare(cpDue(b.t) || '9999'))
   }
   const cpOpen = cpOpenOf(cpFilter)
 
   const shownTasks = (p) => {
     // Now tasks sit in "In focus now" above, so the project list skips them.
-    const rest = p.tasks.filter((t) => !isNowStatus(t.status))
+    const rest = p.tasks.filter((t) => !isNowTask(t, today))
     return expanded.has(p.id) ? rest : rest.slice(0, 3)
   }
 
@@ -852,7 +863,7 @@ export default function Board() {
   // the data that is on screen.
   useEffect(() => {
     live.current = {
-      nodes, day, days: { today: dayToday, tom: dayTom }, projects, where, tasks, date, tableWidth, shownTasks,
+      nodes, day, days: { today: dayToday, tom: dayTom }, projects, where, tasks, date, tableWidth, shownTasks, focusOf,
       place, absorbInto, takeOff, push, toCalendar, intoBlock, unblock, moveBlockItem, reorder,
       changeBlock, layoutStep, tickTask, tickItem, undo, areas, setPicked,
     }
@@ -993,7 +1004,7 @@ export default function Board() {
         return
       }
       if (t.kind === 'rowend') return
-      if (!(t.kind === 'menu' && (drag.kind === 'mtask' || drag.kind === 'mproj'))) t.el.classList.add('bd-over')
+      if (!(t.kind === 'menu' && (drag.kind === 'mtask' || drag.kind === 'mproj' || drag.kind === 'mfocus'))) t.el.classList.add('bd-over')
       if (t.kind === 'grid' || (t.kind === 'blk' && drag.kind === 'blk')) {
         const b = drag.kind === 'blk' ? live.current.day.blocks.find((x) => x.id === drag.id) : null
         const start = M.startFromY(gridY(e, drag.oy), b ? b.dur : 30)
@@ -1071,14 +1082,14 @@ export default function Board() {
       }
 
       const srcNode = d.kind === 'node' ? L.nodes.find((n) => n.id === d.id) : null
-      const proj = d.kind === 'mproj' ? L.projects.find((p) => p.id === d.id) : null
+      const proj = d.kind === 'mproj' || d.kind === 'mfocus' ? L.projects.find((p) => p.id === d.id) : null
       const area = d.kind === 'area' ? L.areas.find((a) => a.id === d.id) : null
       const keys = area
         ? area.nodes.flatMap((id) => L.nodes.find((n) => n.id === id)?.items ?? [])
         : srcNode
         ? srcNode.items
         : proj
-          ? L.shownTasks(proj).map((x) => `c:${x.id}`).filter((k) => !L.where.has(k))
+          ? (d.kind === 'mfocus' ? L.focusOf(proj) : L.shownTasks(proj)).map((x) => `c:${x.id}`).filter((k) => !L.where.has(k))
           : [d.id]
       const opts = area ? { group: true, name: area.name } : srcNode ? { group: srcNode.group, name: srcNode.name } : proj ? { group: true, name: proj.name } : {}
 
@@ -1286,11 +1297,11 @@ export default function Board() {
 
                   <div className="bd-cphead"><span className="bd-mono">In focus now</span><span className="bd-src">{focusGroups.reduce((n, g) => n + g.now.length, 0)} pulled across {focusGroups.length} {focusGroups.length === 1 ? 'project' : 'projects'}</span></div>
                   {!course.loading && !focusGroups.length && <div className="bd-quiet">Nothing pulled into Now in Course+.</div>}
-                  {focusGroups.map(({ p, now }) => {
+                  {focusGroups.map(({ p, now, ticked }) => {
                     const free = now.filter((t) => !where.has(`c:${t.id}`))
                     return (
                       <div key={p.id}>
-                        <div className="bd-phead">
+                        <div className="bd-phead" {...(free.length ? { 'data-drag': 'mfocus', 'data-id': p.id } : {})}>
                           <Dot pillar={p.pillar} />
                           <span className="bd-pn">{p.name}</span>
                           <span className="bd-src">{now.length} in Now</span>
@@ -1299,6 +1310,7 @@ export default function Board() {
                           )}
                         </div>
                         {now.map((t) => tasks.get(`c:${t.id}`)).filter(Boolean).map((t) => menuRow(t, true))}
+                        {ticked.map((t) => menuRow({ ...t, done: true }, true))}
                       </div>
                     )
                   })}
@@ -1319,19 +1331,19 @@ export default function Board() {
                   {projects.map((p) => {
                     const shown = shownTasks(p)
                     const free = shown.filter((t) => !where.has(`c:${t.id}`))
-                    const hidden = p.tasks.filter((t) => !isNowStatus(t.status)).length - shown.length
+                    const hidden = p.tasks.filter((t) => !isNowTask(t, today)).length - shown.length
                     return (
                       <div key={p.id}>
                         <div className="bd-phead" {...(free.length ? { 'data-drag': 'mproj', 'data-id': p.id } : {})}>
                           <Dot pillar={p.pillar} />
                           <span className="bd-pn">{p.name}</span>
-                          <span className="bd-src">{p.tasks.length} open</span>
+                          <span className="bd-src">{p.tasks.filter((t) => !isNowTask(t, today)).length} open{focusOf(p).length ? `, ${focusOf(p).length} in Now` : ''}</span>
                           {free.length > 0 && (
                             <button type="button" className="bd-plus" title="Put the listed tasks on the board as one group" aria-label={`Put ${p.name} on the board`} onClick={() => place(free.map((t) => `c:${t.id}`), null, { group: true, name: p.name })}>+</button>
                           )}
                         </div>
                         {shown.map((t) => tasks.get(`c:${t.id}`)).filter(Boolean).map((t) => menuRow(t, true))}
-                        {[...cpDone.values()].filter((t) => t.projId === p.id && !p.tasks.some((x) => x.id === t.id)).map((t) => menuRow({ ...t, done: true }, true))}
+                        {[...cpDone.values()].filter((t) => t.projId === p.id && !isNowTask(t, today) && !p.tasks.some((x) => x.id === t.id)).map((t) => menuRow({ ...t, done: true }, true))}
                         {(hidden > 0 || expanded.has(p.id)) && (
                           <button type="button" className="bd-more" onClick={() => setExpanded((prev) => { const s = new Set(prev); if (s.has(p.id)) s.delete(p.id); else s.add(p.id); return s })}>
                             {expanded.has(p.id) ? 'Show fewer' : `${hidden} more`}
@@ -1509,7 +1521,9 @@ export default function Board() {
                     // Click on empty time to make a block there; press and drag
                     // down (or up) to draw its length. Empty time only: the grid
                     // itself or an hour line, never a block or a meeting.
-                    if (e.button !== 0) return
+                    // Mouse and pen only, on the wide layout. A finger on the
+                    // grid is a scroll, so touch keeps double-tap (below).
+                    if (e.button !== 0 || e.pointerType === 'touch' || window.matchMedia('(max-width: 820px)').matches) return
                     if (e.target !== gridRef.current && !e.target.closest('.bd-hr')) return
                     const grid = gridRef.current
                     const minAt = (cy) => M.DAY_START + ((cy - grid.getBoundingClientRect().top) / M.HOUR_PX) * 60
@@ -1526,23 +1540,35 @@ export default function Board() {
                       dragged = true
                       const at = clamp(minAt(ev.clientY))
                       // Snap to quarter hours; at least 15 minutes either way.
-                      const a = Math.round(minAt(sy) / 15) * 15
+                      // Anchored where the click preview started, so a small
+                      // drag does not move the start.
+                      const a = Math.min(anchor, M.DAY_END - 15)
                       const b = Math.round(at / 15) * 15
-                      const start = clamp(Math.min(a, b))
+                      const start = Math.min(clamp(Math.min(a, b)), M.DAY_END - 15)
                       const end = clamp(Math.max(a, b, start + 15))
                       spot = { start, dur: Math.max(15, end - start), drawing: true }
                       setCalSpot(spot)
                     }
-                    const onUp = () => {
+                    const stop = () => {
                       grid.removeEventListener('pointermove', onMove)
                       grid.removeEventListener('pointerup', onUp)
-                      grid.removeEventListener('pointercancel', onUp)
-                      setCalSpot({ ...spot, drawing: false })
+                      grid.removeEventListener('pointercancel', onCancel)
                     }
+                    const onUp = () => { stop(); setCalSpot({ ...spot, drawing: false }) }
+                    // A cancelled press (the browser took the gesture) makes nothing.
+                    const onCancel = () => { stop(); setCalSpot(null) }
                     grid.addEventListener('pointermove', onMove)
                     grid.addEventListener('pointerup', onUp)
-                    grid.addEventListener('pointercancel', onUp)
+                    grid.addEventListener('pointercancel', onCancel)
                     setCalSpot(spot)
+                  }}
+                  onDoubleClick={(e) => {
+                    // Touch and the narrow layout: double-tap empty time, as before.
+                    if (calSpot) return
+                    if (e.target !== gridRef.current && !e.target.closest('.bd-hr')) return
+                    const y = e.clientY - gridRef.current.getBoundingClientRect().top
+                    const start = M.DAY_START + Math.floor((y / M.HOUR_PX) * 2) * 30
+                    setCalSpot({ start: Math.max(M.DAY_START, Math.min(start, M.DAY_END - 30)), dur: 30, drawing: false })
                   }}
                 >
                   {Array.from({ length: (M.DAY_END - M.DAY_START) / 60 }, (_, i) => M.DAY_START + i * 60).map((m) => (

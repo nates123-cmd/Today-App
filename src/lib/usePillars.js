@@ -44,12 +44,14 @@ const HIDDEN_STATUSES = new Set(['done', 'dropped', 'archived', 'triage'])
 // same); priority 2/3 band the Icebox order.
 function cpTaskToStatus(t) {
   if (t.done) return 'done'
-  if (t.task_status === 'now' || t.priority === 1) return 'now'
   // Course+ parks a Now task pushed to a later day as 'deferred' and pulls it
   // back into Now on its due date, but only when Course+ itself is opened.
   // Apply the same rule here so Today does not miss it on a morning Course+
-  // has not been opened yet.
+  // has not been opened yet. Checked before priority: Course+ keeps a deferred
+  // priority-1 task out of Now until its date too. Surfaces that stay open
+  // across midnight re-check against their own live date (see `deferred`).
   if (t.task_status === 'deferred') return t.due_date && String(t.due_date).slice(0, 10) <= todayISO() ? 'now' : 'icebox'
+  if (t.task_status === 'now' || t.priority === 1) return 'now'
   if (t.task_status === 'waiting' || t.waiting) return 'waiting'
   if (t.task_status === 'in-progress') return 'in_progress' // legacy, no writer
   if (t.next || t.task_status === 'next') return 'next'
@@ -71,6 +73,7 @@ function statusToCpPatch(status) {
     case 'next':        return { done: false, task_status: 'backlog', next: true,  waiting: null }
     case 'in_progress': return { done: false, task_status: 'now',     next: false, waiting: null }
     case 'waiting':     return { done: false, task_status: 'waiting', next: false }
+    case 'deferred':    return { done: false, task_status: 'deferred', next: false }
     case 'triage':      return { done: false, task_status: 'waiting', next: false }
     case 'blocked':     return { done: false, task_status: 'waiting', next: false }
     case 'dropped':     return { done: true,  task_status: 'backlog', next: false }
@@ -111,6 +114,9 @@ function shapeTask(t) {
     estConfirmed: false,
     depth: t.work_type === 'deep' || t.work_type === 'admin' ? t.work_type : null,
     status: cpTaskToStatus(t),
+    // Raw Course+ 'deferred' flag, so a view that outlives the day can re-decide
+    // Now against its own date, and an undo can put the task back as deferred.
+    deferred: !t.done && t.task_status === 'deferred',
     doDate: t.due_date,
     projectId: t.project_id,
     pillar: t._pillar ?? null,
