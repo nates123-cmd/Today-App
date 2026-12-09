@@ -17,6 +17,7 @@ import { useBoardReminders, useBoardDay, setCourseTaskDone, createCourseTask, de
 import { todayISO, tomorrowISO, isoDate, addDays, isPlanningTomorrow } from '../lib/day.js'
 import { daysFromToday } from '../lib/surfaceActions.js'
 import * as M from '../lib/boardModel.js'
+import { launcher } from '../lib/launcher.js'
 
 const SECTIONS = [
   { id: 'today', label: 'Today' },
@@ -94,15 +95,16 @@ function AddLine({ placeholder, onAdd, sub }) {
 // One task as it appears inside a group or a block.
 // `drag`: [kind, id] makes the row draggable out of the inside view, onto a
 // push zone, the open space or another group.
-function ItemRow({ title, done, pillar, source, kind, start, canAct, onTick, onKind, onStart, onCopy, onTakeOut, drag, rowId }) {
+function ItemRow({ title, done, pillar, source, kind, start, canAct, onTick, onKind, onStart, onCopy, onTakeOut, drag, rowId, cursor, onPrompt, launched }) {
   return (
-    <div className={`bd-item${done ? ' done' : ''}`} data-row={rowId} {...(drag ? { 'data-drag': drag[0], 'data-id': drag[1] } : {})}>
+    <div className={`bd-item${done ? ' done' : ''}${cursor ? ' bd-cursor' : ''}`} data-row={rowId} {...(drag ? { 'data-drag': drag[0], 'data-id': drag[1] } : {})}>
       <button type="button" className="bd-check" aria-pressed={done} aria-label={`Done: ${title}`} onClick={onTick} />
       <div className="bd-ib">
         <div className="bd-itop">
           <Dot pillar={pillar} />
           <span className="bd-ittl">{title}</span>
           <span className="bd-src">{source}</span>
+          {launched && <span className="bd-agent" title={`Session ${launched.id || ''} started ${new Date(launched.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`}>agent</span>}
         </div>
         {!done && canAct && (
           <>
@@ -111,6 +113,7 @@ function ItemRow({ title, done, pillar, source, kind, start, canAct, onTick, onK
                 <span className="bd-lbl">Start</span>
                 <textarea rows={2} value={start} aria-label={`First step for ${title}`} onChange={(e) => onStart(e.target.value)} />
                 <div className="bd-irow">
+                  <button type="button" className="bd-btn" onClick={onPrompt}>Prompt and launch</button>
                   <button type="button" className="bd-btn" onClick={onCopy}>Copy prompt</button>
                 </div>
               </div>
@@ -148,7 +151,13 @@ export default function Board() {
   const [fold, setFold] = useState(loadFold)
   const [expanded, setExpanded] = useState(() => new Set())
   const [cpFilter, setCpFilter] = useState('today')
-  const [open, setOpen] = useState(null) // { type: 'node' | 'block', id }
+  const [open, setOpen] = useState(null) // { type: 'node' | 'block' | 'area' | 'meeting' | 'prompt', id }
+  // The keyboard cursor: a card in the open space, or a task row inside an
+  // open group. Arrow keys move it.
+  const [cursor, setCursor] = useState(null) // { kind: 'node', id } | { kind: 'row', key }
+  // The prompt view: the editable prompt and the folder a session starts in.
+  const [promptDraft, setPromptDraft] = useState(null) // { key, text, path, guessing, folders, launcherUp, launching, back }
+  const keysRef = useRef({}) // the keyboard handlers, read by the one keydown listener
   const [focusName, setFocusName] = useState(false)
   const [toast, setToast] = useState(null)
   const [cpDone, setCpDone] = useState(() => new Map()) // Course+ tasks ticked this session
@@ -809,19 +818,87 @@ export default function Board() {
   const setStart = (key, text) => setLayout((prev) => ({ ...prev, starts: { ...prev.starts, [key]: text } }))
   const startOf = (key) => layout.starts[key] ?? M.defaultStart(tasks.get(key)?.title ?? '')
 
-  const copyPrompt = async (key, group, siblingKeys) => {
+  const promptFor = (key, group, siblingKeys) => {
     const t = tasks.get(key)
-    if (!t) return
+    if (!t) return ''
     const projectTasks = t.src === 'cp'
       ? (projects.find((p) => p.id === t.projId)?.tasks ?? []).filter((x) => x.id !== t.id).slice(0, 6).map((x) => x.label)
       : []
-    const text = M.buildPrompt({
+    return M.buildPrompt({
       task: t,
       start: startOf(key),
       group,
-      siblings: taskList(siblingKeys.filter((k) => k !== key)).map((s) => s.title),
+      siblings: taskList((siblingKeys ?? []).filter((k) => k !== key)).map((s) => s.title),
       projectTasks,
     })
+  }
+
+  // Set one kind on these tasks, or clear it when every one already has it
+  // (pressing C twice takes Claude work back off).
+  const markKind = (keys, kind) => {
+    const ks = keys.filter((k) => tasks.has(k))
+    if (!ks.length) return
+    const off = ks.every((k) => tasks.get(k).kind === kind)
+    begin(off ? 'clear the kind of work' : `mark as ${M.KIND_LABEL[kind]}`)
+    setLayout((prev) => ({ ...prev, kinds: { ...prev.kinds, ...Object.fromEntries(ks.map((k) => [k, off ? 'none' : kind])) } }))
+    say(off ? 'Kind cleared.' : `${ks.length === 1 ? 'Marked' : `Marked ${ks.length}`} as ${M.KIND_LABEL[kind]}.`)
+  }
+
+  // Open the prompt view for one task: the prompt to send, and the folder a
+  // session would start in. Claude guesses the folder; he confirms or changes it.
+  const openPrompt = async (key, group, siblingKeys) => {
+    const t = tasks.get(key)
+    if (!t) return
+    const remembered = layout.folders?.[key] ?? null
+    setPromptDraft({ key, text: promptFor(key, group, siblingKeys), path: remembered, guessing: !remembered, folders: [], launcherUp: null, launching: false, back: open })
+    setOpen({ type: 'prompt', id: key })
+    const up = await launcher.health()
+    if (!up) {
+      setPromptDraft((d) => (d && d.key === key ? { ...d, launcherUp: false, guessing: false } : d))
+      return
+    }
+    const list = await launcher.folders().catch(() => [])
+    setPromptDraft((d) => (d && d.key === key ? { ...d, launcherUp: true, folders: list } : d))
+    if (remembered) return
+    const path = await launcher
+      .guess({ title: t.title, source: t.src === 'cp' ? 'Course+' : 'Apple Reminders', project: t.proj ?? null, group: group ?? null })
+      .catch(() => null)
+    setPromptDraft((d) => (d && d.key === key && !d.path ? { ...d, path: path ?? list[list.length - 1]?.path ?? null, guessing: false } : d && d.key === key ? { ...d, guessing: false } : d))
+  }
+
+  const layoutFolders = (key) => layout.folders?.[key] ?? null
+
+  const closePrompt = () => {
+    const back = promptDraft?.back ?? null
+    setPromptDraft(null)
+    setOpen(back)
+  }
+
+  const launchDraft = async () => {
+    const d = promptDraft
+    if (!d || d.launching || !d.path || !d.text.trim()) return
+    const t = tasks.get(d.key)
+    setPromptDraft({ ...d, launching: true })
+    try {
+      const res = await launcher.launch({ prompt: d.text, path: d.path, name: t?.title ?? 'Board task' })
+      const folder = d.folders.find((f) => f.path === d.path)?.name ?? d.path
+      setLayout((prev) => ({
+        ...prev,
+        folders: { ...(prev.folders ?? {}), [d.key]: d.path },
+        launched: { ...(prev.launched ?? {}), [d.key]: { id: res.id ?? null, at: Date.now(), path: d.path } },
+      }))
+      setPromptDraft(null)
+      setOpen(d.back)
+      say(`Started${res.id ? ` session ${res.id}` : ' a session'} in ${folder}. It's in claude agents and on the deck.`)
+    } catch (err) {
+      setPromptDraft((cur) => (cur ? { ...cur, launching: false } : cur))
+      say(`Could not start it: ${err.message}`)
+    }
+  }
+
+  const copyPrompt = async (key, group, siblingKeys) => {
+    const text = promptFor(key, group, siblingKeys)
+    if (!text) return
     try {
       await navigator.clipboard.writeText(text)
       say('Prompt copied.')
@@ -1138,9 +1215,33 @@ export default function Board() {
         live.current.undo?.()
         return
       }
-      if (e.key !== 'Escape') return
-      if (e.target.matches?.('input, textarea')) e.target.blur()
-      else setOpen(null)
+      const K = keysRef.current
+      // Cmd+Enter launches from the prompt view, even while typing in it.
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && K.promptOpen) {
+        e.preventDefault()
+        K.launchDraft?.()
+        return
+      }
+      const typing = e.target.matches?.('input, textarea, select')
+      if (e.key === 'Escape') {
+        if (typing) { e.target.blur(); return }
+        K.keyAction?.('Escape')
+        return
+      }
+      if (typing || e.metaKey || e.ctrlKey || e.altKey) return
+      const dir = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' }[e.key]
+      if (dir) {
+        e.preventDefault()
+        K.moveCursor?.(dir)
+        return
+      }
+      const k = e.key === 'Enter' ? 'Enter' : e.key.toLowerCase()
+      if (['Enter', 'c', 'd', 'p', 'x'].includes(k)) {
+        // A focused button keeps Enter for itself.
+        if (k === 'Enter' && e.target.closest?.('button, a')) return
+        e.preventDefault()
+        K.keyAction?.(k)
+      }
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
@@ -1224,8 +1325,110 @@ export default function Board() {
       onKind: () => cycleKind(key),
       onStart: (text) => setStart(key, text),
       onCopy: () => copyPrompt(key, group, siblingKeys),
+      onPrompt: () => openPrompt(key, group, siblingKeys),
+      launched: layout.launched?.[key] ?? null,
     }
   }
+
+  // ─────────── keyboard ───────────
+  //
+  // Arrows move a cursor between cards in the open space, or between the task
+  // rows of an open group. Enter opens a group, or the prompt view for a task.
+  // C / D / P mark Claude work / Deep work / Physical (again to clear), X ticks,
+  // Esc backs out one level.
+
+  const rowKeys = openNode ? openNode.items : []
+  const cursorNode = cursor?.kind === 'node' ? nodes.find((n) => n.id === cursor.id) : null
+  const cursorRow = cursor?.kind === 'row' && rowKeys.includes(cursor.key) ? cursor.key : null
+
+  const centerOf = (n) => ({ x: n.x + M.NODE_W / 2, y: n.y + M.NODE_H / 3 })
+
+  // The nearest card in that direction, preferring ones straight ahead.
+  const nodeToward = (from, dir) => {
+    const a = centerOf(from)
+    let best = null
+    for (const n of nodes) {
+      if (n.id === from.id) continue
+      const b = centerOf(n)
+      const dx = b.x - a.x
+      const dy = b.y - a.y
+      const ahead = { left: -dx, right: dx, up: -dy, down: dy }[dir]
+      const side = dir === 'left' || dir === 'right' ? Math.abs(dy) : Math.abs(dx)
+      if (ahead <= 4) continue
+      const score = ahead + side * 2
+      if (!best || score < best.score) best = { n, score }
+    }
+    return best?.n ?? null
+  }
+
+  const firstNode = () => [...nodes].sort((a, b) => a.y - b.y || a.x - b.x)[0] ?? null
+
+  const moveCursor = (dir) => {
+    if (open?.type === 'node' && openNode) {
+      if (!rowKeys.length || (dir !== 'up' && dir !== 'down')) return
+      const i = cursorRow ? rowKeys.indexOf(cursorRow) : -1
+      const next = dir === 'down' ? Math.min(i + 1, rowKeys.length - 1) : Math.max(i - 1, 0)
+      setCursor({ kind: 'row', key: rowKeys[next] })
+      return
+    }
+    if (open) return
+    const target = cursorNode ? nodeToward(cursorNode, dir) ?? cursorNode : firstNode()
+    if (target) setCursor({ kind: 'node', id: target.id })
+  }
+
+  // What the keys act on: the task keys under the cursor, and how to give a
+  // prompt its context.
+  const cursorTarget = () => {
+    if (open?.type === 'node' && openNode && cursorRow) {
+      return { keys: [cursorRow], single: cursorRow, group: openNode.group ? openNode.name : null, siblings: openNode.items }
+    }
+    if (!open && cursorNode) {
+      return { keys: cursorNode.items, single: cursorNode.items.length === 1 ? cursorNode.items[0] : null, group: cursorNode.group ? cursorNode.name : null, siblings: cursorNode.items, node: cursorNode }
+    }
+    return null
+  }
+
+  const keyAction = (key) => {
+    if (key === 'Escape') {
+      if (open?.type === 'prompt') return closePrompt()
+      if (open?.type === 'node' && openNode) {
+        setOpen(null)
+        setCursor({ kind: 'node', id: openNode.id })
+        return
+      }
+      if (open) return setOpen(null)
+      return setCursor(null)
+    }
+    const tg = cursorTarget()
+    if (!tg) return
+    if (key === 'Enter') {
+      if (tg.node && tg.node.group) {
+        setOpen({ type: 'node', id: tg.node.id })
+        setCursor(tg.node.items.length ? { kind: 'row', key: tg.node.items[0] } : null)
+        return
+      }
+      if (tg.single) return openPrompt(tg.single, tg.group, tg.siblings)
+      return
+    }
+    if (key === 'c' || key === 'd' || key === 'p') {
+      const kind = { c: 'claude', d: 'deep', p: 'phys' }[key]
+      return markKind(tg.keys.filter((k) => !tasks.get(k)?.done), kind)
+    }
+    if (key === 'x') {
+      if (!tg.single) return say('Open the group to tick its tasks one at a time.')
+      return tickTask(tg.single)
+    }
+  }
+
+  useEffect(() => {
+    keysRef.current = { moveCursor, keyAction, launchDraft, promptOpen: open?.type === 'prompt' }
+  })
+
+  // Keep the cursor on the screen.
+  useEffect(() => {
+    const el = document.querySelector('.bd-cursor')
+    el?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+  }, [cursor, open])
 
   // Projects a reminder in the open group may be a pointer to.
   const related = openNode
@@ -1255,6 +1458,7 @@ export default function Board() {
           <div className="bd-spacer" />
           {loadError && <span className="bd-err">Could not load everything: {loadError}</span>}
           <button type="button" className="bd-linkbtn" title="Undo the last action (Cmd+Z)" onClick={undo}>Undo</button>
+          <span className="bd-keys" title="Keyboard">Arrows move, Enter opens, C Claude work, D Deep, P Physical, X done, Esc back</span>
           <a className="bd-linkbtn" href="#">Back to Today</a>
         </header>
 
@@ -1441,7 +1645,7 @@ export default function Board() {
                 return (
                   <div
                     key={n.id}
-                    className={`bd-node ${n.group ? 'stack' : 'single'}${isOpen ? ' open' : ''}${picked.has(n.id) ? ' picked' : ''}`}
+                    className={`bd-node ${n.group ? 'stack' : 'single'}${isOpen ? ' open' : ''}${picked.has(n.id) ? ' picked' : ''}${cursor?.kind === 'node' && cursor.id === n.id && !open ? ' bd-cursor' : ''}`}
                     data-node={n.id}
                     data-drag="node"
                     data-id={n.id}
@@ -1473,6 +1677,7 @@ export default function Board() {
                           {ts[0].src === 'cp' && <span className="bd-src">{ts[0].proj}</span>}
                           {ts[0].src === 'pending' && <span className="bd-src">syncing</span>}
                           {schedOf.has(ts[0].key) && <span className="bd-time">{M.fmtTime(schedOf.get(ts[0].key).start)}</span>}
+                          {layout.launched?.[ts[0].key] && <span className="bd-agent">agent</span>}
                         </div>
                       </>
                     )}
@@ -1706,6 +1911,7 @@ export default function Board() {
               <ItemRow
                 key={t.key}
                 rowId={t.key}
+                cursor={cursorRow === t.key}
                 drag={t.done ? null : ['item', t.key]}
                 title={t.title}
                 done={t.done}
@@ -1731,6 +1937,67 @@ export default function Board() {
           ))}
         </aside>
       )}
+
+      {open?.type === 'prompt' && promptDraft && (() => {
+        const d = promptDraft
+        const t = tasks.get(d.key)
+        const folderName = d.folders.find((f) => f.path === d.path)?.name
+        return (
+          <aside className="bd-drawer" aria-label="Prompt">
+            <div className="bd-dtop">
+              <span className="bd-mono">Prompt</span>
+              <button type="button" className="bd-linkbtn" onClick={closePrompt}>Back</button>
+            </div>
+            <h2 className="bd-dtitle">{t?.title ?? 'Task'}</h2>
+            <label className="bd-flabel" htmlFor="bd-folder">Starts in</label>
+            {d.launcherUp === false ? (
+              <div className="bd-quiet">
+                The launcher isn't running on this Mac, so this can only be copied. To launch from here, run
+                <code className="bd-code">sh tools/board-launcher/install.sh</code>
+                once in the Today repo.
+              </div>
+            ) : (
+              <select
+                id="bd-folder"
+                className="bd-select"
+                value={d.path ?? ''}
+                disabled={d.launcherUp !== true}
+                onChange={(e) => setPromptDraft({ ...d, path: e.target.value, guessing: false })}
+              >
+                {!d.path && <option value="">{d.guessing ? 'Claude is picking a folder...' : 'Pick a folder'}</option>}
+                {d.path && !d.folders.some((f) => f.path === d.path) && <option value={d.path}>{d.path}</option>}
+                {d.folders.map((f) => (
+                  <option key={f.path} value={f.path}>{f.name}{f.name.startsWith('No repo') ? '' : `  (${f.path.replace(/^\/Users\/[^/]+/, '~')})`}</option>
+                ))}
+              </select>
+            )}
+            {d.guessing && d.launcherUp && <div className="bd-src">Claude is picking a folder. You can choose one yourself.</div>}
+            {!d.guessing && folderName && !layoutFolders(d.key) && <div className="bd-src">Claude picked {folderName}. Change it if that's wrong.</div>}
+            <textarea
+              className="bd-prompt"
+              rows={12}
+              value={d.text}
+              aria-label="Prompt"
+              onChange={(e) => setPromptDraft({ ...d, text: e.target.value })}
+            />
+            <div className="bd-dacts">
+              <button type="button" className="bd-btn primary" disabled={d.launcherUp !== true || !d.path || d.launching} onClick={launchDraft}>
+                {d.launching ? 'Starting...' : 'Launch'} <span className="bd-kbd">Cmd+Enter</span>
+              </button>
+              <button
+                type="button"
+                className="bd-btn"
+                onClick={async () => {
+                  try { await navigator.clipboard.writeText(d.text); say('Prompt copied.') } catch { say('The browser blocked the copy. Select the text instead.') }
+                }}
+              >
+                Copy
+              </button>
+            </div>
+            <div className="bd-quiet">Launch starts a Claude Code session in the background in that folder, with this prompt. It shows up in claude agents and on the Stream Deck.</div>
+          </aside>
+        )
+      })()}
 
       {openMeeting && (() => {
         const end = openMeeting.start + openMeeting.dur

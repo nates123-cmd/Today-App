@@ -35,6 +35,15 @@ tomorrow.
 - As a Mac app: open the live site in Chrome (Install) or Safari (File, Add to
   Dock). An installed window that is wide and mouse-driven opens on the Board
   (`src/Root.jsx`).
+- Keyboard: arrows move a cursor between cards (and between rows inside an
+  open group), Enter opens a group or a task's prompt, C / D / P mark Claude
+  work / Deep work / Physical (again to clear), X ticks, Esc backs out.
+- Launching: the prompt view can start a Claude Code session (`claude --bg`)
+  in a folder Claude guesses and you confirm. That needs the launcher on the
+  Mac, installed once with `sh tools/board-launcher/install.sh` (listens on
+  127.0.0.1:8796 only and accepts only the Board's own origin). Without it the
+  prompt can still be copied. `BOARD_LAUNCHER_DRY=1` makes it log instead of
+  launch, for testing.
 - To look at it without a login or real data: `npm run dev`, then open
   `/board-preview.html`. It runs the real Board against in-memory tables
   (`src/boardPreviewFetch.js`); `window.__boardWrites` lists every write.
