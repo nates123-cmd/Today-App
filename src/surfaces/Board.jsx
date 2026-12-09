@@ -857,8 +857,8 @@ export default function Board() {
       setPromptDraft((d) => (d && d.key === key ? { ...d, launcherUp: false, guessing: false } : d))
       return
     }
-    const list = await launcher.folders().catch(() => [])
-    setPromptDraft((d) => (d && d.key === key ? { ...d, launcherUp: true, folders: list } : d))
+    const { folders: list, blocked } = await launcher.folders().catch(() => ({ folders: [], blocked: [] }))
+    setPromptDraft((d) => (d && d.key === key ? { ...d, launcherUp: true, folders: list, blocked } : d))
     if (remembered) return
     const path = await launcher
       .guess({ title: t.title, source: t.src === 'cp' ? 'Course+' : 'Apple Reminders', project: t.proj ?? null, group: group ?? null })
@@ -1970,6 +1970,11 @@ export default function Board() {
                   <option key={f.path} value={f.path}>{f.name}{f.name.startsWith('No repo') ? '' : `  (${f.path.replace(/^\/Users\/[^/]+/, '~')})`}</option>
                 ))}
               </select>
+            )}
+            {d.blocked?.length > 0 && (
+              <div className="bd-quiet">
+                macOS is keeping the launcher out of {d.blocked.map((b) => b.replace(/^\/Users\/[^/]+/, '~')).join(' and ')}, so projects there are missing for now.
+              </div>
             )}
             {d.guessing && d.launcherUp && <div className="bd-src">Claude is picking a folder. You can choose one yourself.</div>}
             {!d.guessing && folderName && !layoutFolders(d.key) && <div className="bd-src">Claude picked {folderName}. Change it if that's wrong.</div>}

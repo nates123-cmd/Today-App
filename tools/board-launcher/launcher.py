@@ -75,9 +75,27 @@ def is_repo(path):
     return os.path.exists(os.path.join(path, ".git"))
 
 
+# macOS keeps background programs out of ~/Documents and ~/Desktop unless
+# python3 is given Full Disk Access. Without it those roots are skipped and
+# named here, so the Board can say why its
+# folders are missing instead of failing.
+BLOCKED = set()
+
+
+def listdir(path):
+    try:
+        return sorted(os.listdir(path))
+    except PermissionError:
+        BLOCKED.add(path)
+        return []
+    except OSError:
+        return []
+
+
 def scan_folders():
     seen = set()
     out = []
+    BLOCKED.clear()
 
     def add(path):
         real = os.path.realpath(path)
@@ -89,7 +107,7 @@ def scan_folders():
     for root, depth in ROOTS:
         if not os.path.isdir(root):
             continue
-        for entry in sorted(os.listdir(root)):
+        for entry in listdir(root):
             if entry.startswith("."):
                 continue
             p = os.path.join(root, entry)
@@ -98,7 +116,7 @@ def scan_folders():
             if is_repo(p):
                 add(p)
             elif depth > 1:
-                for sub in sorted(os.listdir(p)):
+                for sub in listdir(p):
                     q = os.path.join(p, sub)
                     if not sub.startswith(".") and os.path.isdir(q) and is_repo(q):
                         add(q)
@@ -175,8 +193,14 @@ def launch(prompt, path, name):
         # For testing the Board end to end without starting a real session.
         log("dry run, would run in", path, ":", cmd[:4], f"<prompt {len(prompt)} chars>")
         return {"id": "d0d0d0d0", "output": "dry run"}
-    res = subprocess.run(cmd, cwd=path, env=spawn_env(), capture_output=True, text=True,
-                         timeout=45, stdin=subprocess.DEVNULL)
+    try:
+        res = subprocess.run(cmd, cwd=path, env=spawn_env(), capture_output=True, text=True,
+                             timeout=45, stdin=subprocess.DEVNULL)
+    except PermissionError:
+        raise RuntimeError(
+            "macOS has not let the launcher into that folder (Desktop and Documents "
+            "are protected). Pick a folder under ~/Developer or the home folder."
+        )
     out = (res.stdout or "") + (res.stderr or "")
     if res.returncode != 0:
         raise RuntimeError(out.strip()[:300] or "claude --bg failed")
@@ -250,7 +274,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             return self._json(200, {"ok": True})
         if self.path == "/folders":
-            return self._json(200, {"folders": folders()})
+            return self._json(200, {"folders": folders(), "blocked": sorted(BLOCKED)})
         self._json(404, {"error": "no such path"})
 
     def do_POST(self):
