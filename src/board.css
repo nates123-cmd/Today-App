@@ -222,6 +222,11 @@ body.bd-resizing, body.bd-resizing * { cursor: ns-resize !important; }
 .bd-asec { border-top: 1px solid var(--divider-strong); padding-top: 12px; }
 .bd-asec .bd-item:first-of-type { border-top: 0; }
 .bd-asechead { display: flex; gap: 10px; align-items: baseline; justify-content: space-between; }
+.bd-asechead[data-drag] { cursor: grab; }
+.bd-asechead.bd-ghost { padding: 8px 12px; }
+.bd-asec.bd-ins-before { box-shadow: inset 0 2px 0 var(--accent); }
+.bd-asec.bd-ins-after { box-shadow: 0 2px 0 var(--accent); }
+.bd-asec.bd-sec-over { background: var(--accent-faint); }
 .bd-dacts { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
 .board .bd-btn { font-family: var(--font-mono); font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; border: 1px solid var(--divider-strong); border-radius: var(--bd-radius); padding: 5px 9px; color: var(--ink-secondary); white-space: nowrap; }
 .board .bd-btn:hover, .board .bd-btn.on { border-color: var(--accent); color: var(--accent); }

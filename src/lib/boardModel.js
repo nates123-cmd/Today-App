@@ -416,6 +416,36 @@ export function reorderInNode(layout, date, nodeId, key, targetKey, after) {
   )
 }
 
+// Move one task into another node, landing just before `targetKey` (or just
+// after it when `after` is set; no target means the end). The node it leaves
+// shrinks, and disappears if that was its last task. Dropping onto a single
+// task makes the pair a group, as stacking on the open space does.
+export function moveKeyToNode(layout, date, key, targetNodeId, targetKey, after, nameIfNew) {
+  const nodes = dayNodes(layout, date)
+  const target = nodes.find((n) => n.id === targetNodeId)
+  if (!target) return { layout, becameGroup: false }
+  if (target.items.includes(key)) return { layout: reorderInNode(layout, date, targetNodeId, key, targetKey, after), becameGroup: false }
+  let becameGroup = false
+  const next = nodes.map((n) => {
+    if (n.id !== targetNodeId) return n.items.includes(key) ? { ...n, items: n.items.filter((k) => k !== key) } : n
+    const items = moveInList([...n.items, key], key, targetKey, after)
+    if (n.group) return { ...n, items }
+    becameGroup = true
+    return { ...n, items, group: true, name: nameIfNew || 'New group' }
+  })
+  return { layout: withNodes(layout, date, next), becameGroup }
+}
+
+// Reorder the groups inside one area. This is the order its inside view lists
+// them in; where they sit on the open space does not change.
+export function reorderInArea(layout, date, areaId, nodeId, targetNodeId, after) {
+  return withAreas(
+    layout,
+    date,
+    dayAreas(layout, date).map((a) => (a.id === areaId ? { ...a, nodes: moveInList(a.nodes, nodeId, targetNodeId, after) } : a))
+  )
+}
+
 // Split a block's checklist into sections, in the order each section first
 // appears. `sectionOf(item)` names the section (a group's name) or returns null
 // for items that belong to none; those collect under one unnamed section.

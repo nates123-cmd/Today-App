@@ -566,9 +566,28 @@ export default function Board() {
   // A row dropped on another row of the same inside view: change the order.
   // In a group that is layout only. In a calendar block it is the checklist
   // order the phone shows too.
-  const reorder = (kind, id, targetId, after) => {
+  //
+  // An area's inside view lists several groups at once, so there a row can
+  // also land in a different group (`secId` names the group when the drop was
+  // on its section rather than on a row), and a group's heading can be dragged
+  // to change the order of the groups.
+  const reorder = (kind, id, targetId, after, secId) => {
+    if (kind === 'asec') {
+      if (openArea && targetId) layoutStep('reorder the groups', (prev) => M.reorderInArea(prev, date, openArea.id, id, targetId, after))
+      return
+    }
     if (kind === 'item') {
-      if (openNode) layoutStep('reorder', (prev) => M.reorderInNode(prev, date, openNode.id, id, targetId, after))
+      const from = nodes.find((n) => n.items.includes(id))
+      const to = targetId ? nodes.find((n) => n.items.includes(targetId)) : secId ? nodes.find((n) => n.id === secId) : openNode
+      if (!from || !to) return
+      if (from.id === to.id) {
+        layoutStep('reorder', (prev) => M.reorderInNode(prev, date, to.id, id, targetId, after))
+        return
+      }
+      begin('move to another group')
+      const res = M.moveKeyToNode(layout, date, id, to.id, targetId, after, M.groupName(taskList([...to.items, id])))
+      setLayout(res.layout)
+      if (res.becameGroup) say('Stacked into a group. Open it to name it.')
       return
     }
     if (!openBlock) return
@@ -953,7 +972,7 @@ export default function Board() {
     let mq = null // a box being dragged out on the open space
     const wide = () => !window.matchMedia('(max-width: 820px)').matches
     const clearOver = () => {
-      document.querySelectorAll('.bd-over').forEach((n) => n.classList.remove('bd-over'))
+      document.querySelectorAll('.bd-over, .bd-sec-over').forEach((n) => n.classList.remove('bd-over', 'bd-sec-over'))
       document.querySelectorAll('.bd-ins-before, .bd-ins-after').forEach((n) => n.classList.remove('bd-ins-before', 'bd-ins-after'))
       document.querySelectorAll('.bd-dropline').forEach((n) => n.remove())
     }
@@ -973,7 +992,16 @@ export default function Board() {
       if (drag.kind === 'item' || drag.kind === 'bitem') {
         const row = el.closest('.bd-item[data-row]')
         if (row) return row.dataset.row === drag.id ? null : { kind: 'row', el: row, id: row.dataset.row }
+        // In an area's inside view, the rest of a group's section means the
+        // end of that group.
+        const sec = el.closest('.bd-asec[data-sec]')
+        if (sec) return { kind: 'rowend', el: null, secEl: sec, sec: sec.dataset.sec }
         if (el.closest('.bd-drawer')) return { kind: 'rowend', el: null }
+      }
+      // A group's heading dragged inside an area only reorders the groups.
+      if (drag.kind === 'asec') {
+        const sec = el.closest('.bd-asec[data-sec]')
+        return sec && sec.dataset.sec !== drag.id ? { kind: 'sec', el: sec, id: sec.dataset.sec } : null
       }
       const node = el.closest('[data-node]')
       if (node && drag.kind !== 'area' && !(drag.kind === 'node' && node.dataset.node === drag.id)) return { kind: 'node', el: node, id: node.dataset.node }
@@ -1075,12 +1103,15 @@ export default function Board() {
       const t = targetAt(e.clientX, e.clientY)
       clearOver()
       if (!t) return
-      if (t.kind === 'row') {
+      if (t.kind === 'row' || t.kind === 'sec') {
         const r = t.el.getBoundingClientRect()
         t.el.classList.add(e.clientY > r.top + r.height / 2 ? 'bd-ins-after' : 'bd-ins-before')
         return
       }
-      if (t.kind === 'rowend') return
+      if (t.kind === 'rowend') {
+        t.secEl?.classList.add('bd-sec-over')
+        return
+      }
       if (!(t.kind === 'menu' && (drag.kind === 'mtask' || drag.kind === 'mproj' || drag.kind === 'mfocus'))) t.el.classList.add('bd-over')
       if (t.kind === 'grid' || (t.kind === 'blk' && drag.kind === 'blk')) {
         const b = drag.kind === 'blk' ? live.current.day.blocks.find((x) => x.id === drag.id) : null
@@ -1134,9 +1165,9 @@ export default function Board() {
         return M.clampPos(e.clientX - r.left - d.ox, e.clientY - r.top - d.oy, L.tableWidth())
       }
 
-      if (t.kind === 'row' || t.kind === 'rowend') {
+      if (t.kind === 'row' || t.kind === 'rowend' || t.kind === 'sec') {
         const r = t.el?.getBoundingClientRect()
-        L.reorder(d.kind, d.id, t.kind === 'row' ? t.id : null, !!r && e.clientY > r.top + r.height / 2)
+        L.reorder(d.kind, d.id, t.kind === 'rowend' ? null : t.id, !!r && e.clientY > r.top + r.height / 2, t.sec)
         return
       }
 
@@ -2059,8 +2090,8 @@ export default function Board() {
               ))}
             </div>
             {members.map((n) => (
-              <section key={n.id} className="bd-asec">
-                <div className="bd-asechead">
+              <section key={n.id} className="bd-asec" data-sec={n.id}>
+                <div className="bd-asechead" {...(members.length > 1 ? { 'data-drag': 'asec', 'data-id': n.id, title: 'Drag to reorder the groups' } : {})}>
                   <span className="bd-nname">{n.group ? n.name : 'Single task'}</span>
                   <button type="button" className="bd-textbtn" onClick={() => layoutStep('take out of the area', (prev) => M.dropFromArea(prev, date, openArea.id, n.id))}>Take out of {openArea.name}</button>
                 </div>
@@ -2068,6 +2099,7 @@ export default function Board() {
                   <ItemRow
                     key={t.key}
                     rowId={t.key}
+                    drag={t.done ? null : ['item', t.key]}
                     title={t.title}
                     done={t.done}
                     onTick={() => tickTask(t.key)}
