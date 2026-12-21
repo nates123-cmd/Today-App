@@ -19,6 +19,7 @@ import { useReminders, dueLabelFor } from '../lib/useReminders.js'
 import { useSyncAge, fmtAge } from '../lib/useSyncAge.js'
 import { addDays, isoDate } from '../lib/day.js'
 import { IconCheck, IconClose } from '../icons.jsx'
+import { MustsCard } from './MustsCard.jsx'
 
 const PILLAR_NAMES = {
   arrow: 'Arrow',
@@ -206,6 +207,9 @@ export function TomorrowPlan({ onOpenBlock, itemCounts }) {
           </span>
         </div>
       </div>
+
+      {/* ─── musts: named first, they gate every project session ─── */}
+      <MustsCard dateISO={dateISO} mode="plan" />
 
       {/* ─── 01 agenda ─── */}
       <SectionLabel n="01" right={fmtAge(syncAge.calendar) ? `gcal · ${fmtAge(syncAge.calendar)}` : 'gcal · not synced'}>

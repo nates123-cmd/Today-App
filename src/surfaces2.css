@@ -2024,3 +2024,76 @@
   font-family: var(--font-mono); font-size: 9px;
   color: var(--ink-tertiary); padding-left: 41px;
 }
+
+/* ───────────────── MUSTS — the 1 to 3 that gate project sessions ─────────────────
+   Named on the Tomorrow plan, checked off on Live. Same quiet row language as
+   the reminders strip; the accent only marks the worst one and the unlock. */
+
+.musts-card { margin-bottom: 8px; }
+.live .musts-card { margin: 4px 0 18px; }
+.musts-card.unlocked .tmrw-step-right { color: var(--pillar-sunny); }
+
+.must-row {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--divider);
+}
+.must-check {
+  flex-shrink: 0;
+  width: 18px; height: 18px; margin-top: 1px;
+  border-radius: 5px;
+  border: 1px solid var(--divider-strong);
+  background: transparent; cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.must-check:hover { border-color: var(--accent); }
+.must-check.on { background: var(--accent); border-color: var(--accent); }
+.must-body { flex: 1; min-width: 0; }
+.must-label {
+  font-size: 14px; color: var(--ink-primary);
+  letter-spacing: -0.005em; line-height: 1.35;
+}
+.must-row.done .must-label { color: var(--ink-tertiary); text-decoration: line-through; }
+.must-meta {
+  font-family: var(--font-mono); font-size: 9px;
+  letter-spacing: 0.06em; color: var(--ink-tertiary);
+  margin-top: 3px;
+}
+.must-carried {
+  margin-left: 8px;
+  font-family: var(--font-mono); font-size: 9px;
+  letter-spacing: 0.06em; color: var(--ink-faint);
+}
+.must-carried.decide { color: var(--pillar-arrow); }
+.must-worst {
+  flex-shrink: 0;
+  padding: 3px 7px; border-radius: 6px;
+  border: 1px solid var(--divider-strong);
+  background: transparent; color: var(--ink-tertiary);
+  font-family: var(--font-mono); font-size: 9px;
+  letter-spacing: 0.1em; text-transform: uppercase;
+  cursor: pointer;
+}
+.must-worst.on { border-color: var(--accent); color: var(--accent); background: var(--accent-faint); }
+.must-worst.static { cursor: default; }
+.must-worst:disabled { opacity: 0.4; cursor: default; }
+.must-action-edit {
+  width: 100%; margin-top: 3px; padding: 2px 0;
+  border: none; border-bottom: 1px dashed var(--divider-strong);
+  background: transparent; color: var(--ink-secondary);
+  font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.04em;
+  outline: none;
+}
+.must-action-edit:focus { border-bottom-color: var(--accent); }
+.must-carry { margin-top: 10px; }
+.must-add { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.must-input {
+  padding: 9px 10px; border-radius: 8px;
+  border: 1px solid var(--divider-strong);
+  background: var(--bg-surface); color: var(--ink-primary);
+  font-size: 13px; outline: none;
+}
+.must-input.action { font-family: var(--font-mono); font-size: 11px; }
+.must-input:focus { border-color: var(--accent); }
+.must-add-btn { flex: none; align-self: flex-end; padding: 8px 18px; }
+.must-error { color: var(--pillar-arrow); }
