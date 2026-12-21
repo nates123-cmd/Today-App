@@ -2097,3 +2097,5 @@
 .must-input:focus { border-color: var(--accent); }
 .must-add-btn { flex: none; align-self: flex-end; padding: 8px 18px; }
 .must-error { color: var(--pillar-arrow); }
+.morning .musts-card { margin: 0 0 16px; }
+.morning .musts-card .tmrw-step-label { margin-top: 4px; }

@@ -12,6 +12,7 @@
 // same rows the phone uses, and only the open-space layout is new, local state.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { MustsCard } from './MustsCard.jsx'
 import { usePillars } from '../lib/usePillars.js'
 import { useBoardReminders, useBoardDay, setCourseTaskDone, createCourseTask, deleteCourseTask } from '../lib/useBoardData.js'
 import { todayISO, tomorrowISO, isoDate, addDays, isPlanningTomorrow } from '../lib/day.js'
@@ -1495,6 +1496,8 @@ export default function Board() {
 
         <main className="bd-desk">
           <nav className="bd-menu" aria-label="Sources">
+            <MustsCard key={date} dateISO={date} mode={dayKey === 'tom' ? 'plan' : 'live'} />
+
             <div>
               <h2>
                 <button type="button" className="bd-fold" aria-expanded={!fold.rem} onClick={() => setFold((f) => ({ ...f, rem: !f.rem }))}><Caret folded={fold.rem} />Reminders</button>

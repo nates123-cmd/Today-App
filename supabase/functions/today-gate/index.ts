@@ -10,6 +10,10 @@ import { gateState } from "./gate.js";
 //        -> { open, why, next, musts: [{ label, first_action, worst, done }] }
 //   POST { kind: 'blocked'|'override'|'open', date, reason?, cwd?, session_id? }
 //        -> log one gate event (overrides are the data for the weekly check)
+//   POST { action: 'set_musts', date, musts: [{ label, first_action? }] }
+//        -> name musts from chat (fills open slots, cap 3), returns gate state
+//   POST { action: 'done', date, index }   (1-based, in position order)
+//        -> check one off from chat, returns gate state
 //
 // Auth: `x-capture-key` must equal the project's CAPTURE_KEY secret. That key
 // already lives on the Mac (~/.config/capture-reminders.env) for the Reminders
@@ -51,6 +55,14 @@ function rest(path: string, init: RequestInit = {}) {
   });
 }
 
+async function readMusts(date: string) {
+  const r = await rest(
+    `today_musts?user_id=eq.${OWNER_ID}&date=eq.${date}` +
+      `&select=id,label,first_action,worst,done,position,carried_count&order=position.asc`,
+  );
+  return r.ok ? await r.json() : null;
+}
+
 function sameKey(a: string, b: string) {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -85,6 +97,49 @@ Deno.serve(async (req) => {
     } catch {
       return json({ error: "bad json" }, 400);
     }
+    if (body.action === "set_musts" || body.action === "done") {
+      const date = String(body.date || "");
+      if (!DATE_RE.test(date)) return json({ error: "date=YYYY-MM-DD required" }, 400);
+      const cur = await readMusts(date);
+      if (!cur) return json({ error: "read failed" }, 502);
+
+      if (body.action === "set_musts") {
+        const incoming = Array.isArray(body.musts) ? body.musts : [];
+        const room = Math.max(0, 3 - cur.length);
+        let pos = cur.reduce((m: number, x: { position: number }) => Math.max(m, x.position + 1), 0);
+        const rows = incoming
+          .map((m: { label?: unknown; first_action?: unknown }) => ({
+            label: String(m?.label ?? "").trim().slice(0, 200),
+            first_action: m?.first_action ? String(m.first_action).trim().slice(0, 200) : null,
+          }))
+          .filter((m: { label: string }) => m.label)
+          .slice(0, room)
+          .map((m: { label: string; first_action: string | null }) => ({ ...m, user_id: OWNER_ID, date, position: pos++ }));
+        if (rows.length) {
+          const w = await rest("today_musts", {
+            method: "POST",
+            headers: { Prefer: "return=minimal" },
+            body: JSON.stringify(rows),
+          });
+          if (!w.ok) return json({ error: "write failed", detail: await w.text() }, 502);
+        }
+        const after = await readMusts(date);
+        return json({ date, added: rows.length, dropped: incoming.length - rows.length, ...gateState(date, after || []) });
+      }
+
+      const idx = Number(body.index);
+      const target = cur[idx - 1];
+      if (!target) return json({ error: `no must #${body.index}` }, 400);
+      const u = await rest(`today_musts?id=eq.${target.id}`, {
+        method: "PATCH",
+        headers: { Prefer: "return=minimal" },
+        body: JSON.stringify({ done: true }),
+      });
+      if (!u.ok) return json({ error: "update failed", detail: await u.text() }, 502);
+      const after = await readMusts(date);
+      return json({ date, checked: target.label, ...gateState(date, after || []) });
+    }
+
     const kind = String(body.kind || "");
     const date = String(body.date || "");
     if (!KINDS.has(kind)) return json({ error: "kind must be blocked|override|open" }, 400);
