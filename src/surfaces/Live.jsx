@@ -5,6 +5,8 @@
 import React from 'react'
 import { IconArrowUR } from '../icons.jsx'
 import { activeStep } from '../lib/subSchedule.js'
+import { MustsCard } from './MustsCard.jsx'
+import { todayISO } from '../lib/day.js'
 
 // Routines that deep-link into another suite app when tapped from Live.
 // Keyed by source_id (the routine slug from Scheduling's dock).
@@ -195,6 +197,8 @@ export function Live({ placed: placedProp, onOpenBlock, itemCounts, itemsByBlock
           <div className="live-now">{nowTimeStr}</div>
         </div>
         <div className="live-subtitle">{dateStr}</div>
+
+        <MustsCard dateISO={todayISO()} mode="live" />
 
         {/* Recent past — compact */}
         {past.length > 0 && (
