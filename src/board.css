@@ -280,3 +280,13 @@ body.bd-resizing, body.bd-resizing * { cursor: ns-resize !important; }
 @media (prefers-reduced-motion: no-preference) {
   .bd-node, .bd-blk { transition: border-color 0.12s ease, box-shadow 0.12s ease; }
 }
+
+/* Musts on the Board. `.board button` resets every button, so the musts
+   controls get their look back here. */
+.board .musts-card .tmrw-step-label { margin-top: 0; }
+.board .must-check { width: 18px; height: 18px; border: 1px solid var(--divider-strong); border-radius: 5px; }
+.board .must-check.on { background: var(--accent); border-color: var(--accent); }
+.board .must-worst { padding: 3px 7px; border: 1px solid var(--divider-strong); border-radius: 6px; color: var(--ink-tertiary); }
+.board .must-worst.on { border-color: var(--accent); color: var(--accent); background: var(--accent-faint); }
+.board .must-add-btn { padding: 8px 18px; border: 1px solid var(--accent); border-radius: 8px; color: var(--accent); }
+.board .must-add-btn:disabled { opacity: 0.45; }
