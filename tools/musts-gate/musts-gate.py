@@ -4,9 +4,9 @@
 Rule: until today's musts are done, Claude only works on the musts.
 
 Flow, per local day:
-  - weekday, nothing named  -> blocked: "Wait. What do you need to do today?"
-                               the NEXT prompt in that session is the answer;
-                               it is saved to Today as the musts (cap 3)
+  - weekday, nothing named  -> prompt goes through, but Claude first runs a
+                               short interview to find 1 to 3 musts and saves
+                               them with ~/.claude/hooks/musts set ...
   - musts named, not done   -> prompt goes through, but Claude is told to do
                                only must-related work and to refuse the rest
   - all done (or weekend with nothing named) -> fully open, every session
@@ -131,32 +131,18 @@ def numbered(musts):
     return "\n".join(out)
 
 
-def parse_musts(text):
-    """Split a free-text answer into up to 3 musts.
-    One per line, or separated by ';', or (single line) by commas."""
-    t = text.strip()
-    parts = [p for p in re.split(r"\n+", t) if p.strip()]
-    if len(parts) == 1:
-        # One line: split on ; and , together when that gives 2 or 3 items
-        # ("a, b; c" is three musts). More than 3 pieces means commas are
-        # inside a must, so fall back to ; only.
-        both = [p for p in re.split(r"[;,]", t) if p.strip()]
-        parts = both if len(both) <= 3 else [p for p in t.split(";") if p.strip()]
-    clean = []
-    for p in parts:
-        p = re.sub(r"^\s*(?:[-*\u2022]|\d+[.)])\s*", "", p).strip()
-        p = re.sub(r"^(?:and|then)\s+", "", p, flags=re.IGNORECASE)
-        if p:
-            clean.append(p[:200])
-    return clean
+INTERVIEW = """MUSTS GATE: it is a weekday and Nate has named no musts for today. His rule: no project work until he has named 1 to 3 musts, and then only must-related work until they are done.
 
-
-ASK = (
-    "Wait. What do you need to do today?\n\n"
-    "Reply with 1 to 3 musts, one per line (or separated by ;). They get saved to Today, "
-    "and until they are done I will only work on them.\n\n"
-    "Need in anyway? Reply `override, <reason>`. It gets logged."
-)
+Before doing anything else for this message (even if it asks for something specific), run a SHORT interview to find today's musts. One question per turn, plain and quick, at most about 5 questions in all:
+  1. What is due or at risk today or tomorrow (work and life)?
+  2. What has been slipping or nagging for a while?
+  3. Which of those does he most want to avoid? (that one is the worst one, done first)
+If the Today or Course+ tools are available, you may glance at today's calendar and due tasks to suggest candidates, but keep it fast.
+Then propose up to 3 musts, each a concrete outcome for today with a first PHYSICAL action ("open the Q1 doc, write 3 bullets"), and the worst one flagged. Push back if there are more than 3 or they are vague. Ask him to confirm or edit.
+Once he confirms, save them by running exactly:
+  ~/.claude/hooks/musts set "!Worst label :: first action" "Label :: first action" ...
+(prefix ! marks the worst one; the command prints the saved list). Tell him they are in Today, then pick up his original request ONLY if it is work on one of the musts; otherwise remind him of the rule.
+If he says `override` at any point, the gate opens for this session (the hook handles it); just carry on. Keep the interview warm and brisk, no lecture."""
 
 
 def gate_context(state):
@@ -245,27 +231,12 @@ def main():
         return 0
 
     if state.get("why") == "none_named":
+        # Weekday, nothing named: Claude interviews him first (weekends are
+        # already open above). Logged once per session.
         if not _has("asked", day, sid):
             _add("asked", day, sid)
-            log_event(key, day, "blocked", inp, "asked for musts")
-            return block(ASK)
-        # This prompt is the answer to "what do you need to do today?"
-        musts = parse_musts(prompt)
-        if not musts:
-            return block(ASK)
-        try:
-            st = call("POST", key, body={
-                "action": "set_musts", "date": day,
-                "musts": [{"label": x} for x in musts],
-            })
-        except Exception as e:
-            return block(f"Could not save those to Today: {e}\n\nTry again, or name them in the Today app.")
-        extra = f"\n\n(Kept the first 3. Musts are capped at 3.)" if st.get("dropped") else ""
-        return block(
-            "Saved to Today:\n" + numbered(st.get("musts") or []) + extra +
-            "\n\nUntil these are done I will only work on them. `done <n>` checks one off. "
-            "Now, what do you want to start with?"
-        )
+            log_event(key, day, "blocked", inp, "interview for musts")
+        return context(INTERVIEW)
 
     # Musts named, some open: let it through, Claude enforces relatedness.
     return context(gate_context(state))

@@ -12,7 +12,8 @@ CMD="/usr/bin/python3 $DEST"
 if [[ "${1:-}" != "--remove" ]]; then
   mkdir -p "$(dirname "$DEST")"
   cp "$HERE/musts-gate.py" "$DEST"
-  chmod +x "$DEST"
+  cp "$HERE/musts" "$HOME/.claude/hooks/musts"
+  chmod +x "$DEST" "$HOME/.claude/hooks/musts"
 fi
 cp "$SETTINGS" "$SETTINGS.bak-musts-gate"
 

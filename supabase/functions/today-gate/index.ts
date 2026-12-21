@@ -10,7 +10,7 @@ import { gateState } from "./gate.js";
 //        -> { open, why, next, musts: [{ label, first_action, worst, done }] }
 //   POST { kind: 'blocked'|'override'|'open', date, reason?, cwd?, session_id? }
 //        -> log one gate event (overrides are the data for the weekly check)
-//   POST { action: 'set_musts', date, musts: [{ label, first_action? }] }
+//   POST { action: 'set_musts', date, musts: [{ label, first_action?, worst? }] }
 //        -> name musts from chat (fills open slots, cap 3), returns gate state
 //   POST { action: 'done', date, index }   (1-based, in position order)
 //        -> check one off from chat, returns gate state
@@ -108,18 +108,27 @@ Deno.serve(async (req) => {
         const room = Math.max(0, 3 - cur.length);
         let pos = cur.reduce((m: number, x: { position: number }) => Math.max(m, x.position + 1), 0);
         const rows = incoming
-          .map((m: { label?: unknown; first_action?: unknown }) => ({
+          .map((m: { label?: unknown; first_action?: unknown; worst?: unknown }) => ({
             label: String(m?.label ?? "").trim().slice(0, 200),
             first_action: m?.first_action ? String(m.first_action).trim().slice(0, 200) : null,
+            worst: !!m?.worst,
           }))
           .filter((m: { label: string }) => m.label)
-          .slice(0, room)
-          .map((m: { label: string; first_action: string | null }) => ({ ...m, user_id: OWNER_ID, date, position: pos++ }));
-        if (rows.length) {
+          .slice(0, room);
+        // One worst per day (partial unique index): keep only the first flagged,
+        // and none if the day already has one.
+        const hasWorst = cur.some((x: { worst: boolean }) => x.worst);
+        let seen = hasWorst;
+        const rowsFinal = rows.map((m: { label: string; first_action: string | null; worst: boolean }) => {
+          const worst = m.worst && !seen;
+          if (worst) seen = true;
+          return { ...m, worst, user_id: OWNER_ID, date, position: pos++ };
+        });
+        if (rowsFinal.length) {
           const w = await rest("today_musts", {
             method: "POST",
             headers: { Prefer: "return=minimal" },
-            body: JSON.stringify(rows),
+            body: JSON.stringify(rowsFinal),
           });
           if (!w.ok) return json({ error: "write failed", detail: await w.text() }, 502);
         }
