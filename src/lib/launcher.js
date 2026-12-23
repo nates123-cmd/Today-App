@@ -29,7 +29,8 @@ async function call(path, body, ms) {
 
 export const launcher = {
   health: () => call('/health', null, 1500).then(() => true, () => false),
-  folders: () => call('/folders', null, 4000).then((d) => d.folders ?? []),
+  // -> { folders, blocked }: `blocked` lists folders macOS has kept the launcher out of
+  folders: () => call('/folders', null, 4000).then((d) => ({ folders: d.folders ?? [], blocked: d.blocked ?? [] })),
   // { title, source, project, group } -> folder path
   guess: (task) => call('/guess', task, 70000).then((d) => d.path),
   // { prompt, path, name } -> { id }
