@@ -6,7 +6,7 @@ Rule: no personal Claude Code session opens until today's musts are done.
 - Check them off on Live.
 - Also on the Board (desktop, `#board`) and at the top of Morning.
 - The hook (`musts-gate.py`, UserPromptSubmit), on every prompt until the session is open:
-  - weekday, nothing named: blocked with "Wait. What do you need to do today?"; the next prompt is saved as the musts (one per line, or `;` / `,` separated, cap 3)
+  - weekday, nothing named: prompt goes through, but Claude first runs a short interview (due/at risk, slipping, most dreaded), proposes up to 3 musts with first actions, and saves them with `~/.claude/hooks/musts set "!Worst :: first action" "Label :: first action"`
   - musts named, some open: prompt goes through with context telling Claude to do only must-related work and refuse the rest
   - `done <n>`: checks off must n from chat
   - all done, or weekend with none named: open for every session
@@ -18,3 +18,5 @@ Install / update: `tools/musts-gate/install.sh`. Remove: `tools/musts-gate/insta
 Emergency off: `touch ~/.config/musts-gate/off`.
 Test without logging: `MUSTS_GATE_DRY=1 MUSTS_GATE_STATE=/tmp/x`.
 Auth: reuses `CAPTURE_KEY` from `~/.config/capture-reminders.env`.
+
+`musts` CLI: `musts show`, `musts set ...`, `musts done 2` (installed to `~/.claude/hooks/musts`). The first save asks for Bash permission; allow it once or always.
