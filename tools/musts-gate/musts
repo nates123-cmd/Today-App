@@ -1,0 +1,93 @@
+#!/usr/bin/python3
+"""musts: read and write today's musts in Today from the terminal.
+
+  musts show
+  musts set "Label :: first action" "Label :: first action" ...   (cap 3)
+            prefix a label with ! to flag it as the worst one:  "!Call the vendor :: open the thread"
+  musts done 2
+
+Used by Claude at the end of the weekday musts interview (see musts-gate.py).
+Installed to ~/.claude/hooks/musts by tools/musts-gate/install.sh.
+MUSTS_GATE_DATE overrides the day (tests only).
+"""
+
+import datetime
+import json
+import os
+import subprocess
+import sys
+
+GATE_URL = "https://xsmnfcmtbpeaccnyinkr.supabase.co/functions/v1/today-gate"
+ENV_FILE = os.path.expanduser("~/.config/capture-reminders.env")
+STATE_DIR = os.environ.get("MUSTS_GATE_STATE") or os.path.expanduser("~/.local/state/musts-gate")
+
+
+def key():
+    with open(ENV_FILE) as f:
+        for line in f:
+            if line.startswith("CAPTURE_KEY="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    sys.exit("no CAPTURE_KEY in " + ENV_FILE)
+
+
+def call(method, query="", body=None):
+    cmd = ["/usr/bin/curl", "-sS", "-m", "8", "-X", method,
+           "-H", "x-capture-key: " + key(), "-H", "content-type: application/json"]
+    if body is not None:
+        cmd += ["--data-binary", json.dumps(body)]
+    cmd.append(GATE_URL + query)
+    out = subprocess.run(cmd, capture_output=True, text=True)
+    if out.returncode != 0:
+        sys.exit("network error: " + out.stderr.strip())
+    data = json.loads(out.stdout)
+    if data.get("error"):
+        sys.exit("error: " + data["error"])
+    return data
+
+
+def show(st):
+    musts = st.get("musts") or []
+    if not musts:
+        print("No musts named for", st.get("date"))
+    for i, m in enumerate(musts, 1):
+        box = "[x]" if m.get("done") else "[ ]"
+        worst = "  (worst, do first)" if m.get("worst") else ""
+        print(f"{i}. {box} {m['label']}{worst}")
+        if m.get("first_action"):
+            print(f"      first: {m['first_action']}")
+    print("gate:", "OPEN" if st.get("open") else "closed", f"({st.get('why')})")
+    if st.get("open") and st.get("why") == "all_done":
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(os.path.join(STATE_DIR, "passed-" + st["date"]), "a") as f:
+            f.write("ALL\n")
+
+
+def main(argv):
+    day = os.environ.get("MUSTS_GATE_DATE") or datetime.date.today().isoformat()
+    if not argv or argv[0] in ("show", "-h", "--help"):
+        if argv and argv[0] in ("-h", "--help"):
+            print(__doc__)
+            return
+        show(call("GET", "?date=" + day))
+        return
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "set":
+        items = []
+        for raw in rest:
+            worst = raw.startswith("!")
+            label, _, action = raw.lstrip("!").partition("::")
+            items.append({"label": label.strip(), "first_action": action.strip() or None, "worst": worst})
+        st = call("POST", body={"action": "set_musts", "date": day, "musts": items})
+        if st.get("dropped"):
+            print(f"(dropped {st['dropped']}: musts are capped at 3)")
+        show(st)
+    elif cmd == "done":
+        st = call("POST", body={"action": "done", "date": day, "index": int(rest[0])})
+        print("checked:", st.get("checked"))
+        show(st)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

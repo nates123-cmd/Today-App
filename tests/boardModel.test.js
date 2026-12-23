@@ -166,6 +166,41 @@ describe('layout', () => {
     const id = M.dayNodes(l, D)[0].id
     expect(items(M.reorderInNode(l, D, id, 'r:3', 'r:1', false))).toEqual([['r:3', 'r:1', 'r:2'], ['r:8', 'r:9']])
   })
+  it('moves a task into another group at the spot it was dropped', () => {
+    let l = M.placeNode(M.emptyLayout(), D, ['r:1', 'r:2', 'r:3'], pos, { name: 'A' })
+    l = M.placeNode(l, D, ['r:8', 'r:9'], { x: 400, y: 50 }, { name: 'B' })
+    l = M.placeNode(l, D, ['r:5'], { x: 400, y: 300 })
+    const [a, b, c] = M.dayNodes(l, D).map((n) => n.id)
+    l = M.makeArea(l, D, [a, b, c], 'Arrow')
+    // Before a row, after a row, and onto the section (no row) for the end.
+    expect(items(M.moveKeyToNode(l, D, 'r:3', b, 'r:9', false).layout)).toEqual([['r:1', 'r:2'], ['r:8', 'r:3', 'r:9'], ['r:5']])
+    expect(items(M.moveKeyToNode(l, D, 'r:3', b, 'r:8', true).layout)).toEqual([['r:1', 'r:2'], ['r:8', 'r:3', 'r:9'], ['r:5']])
+    expect(items(M.moveKeyToNode(l, D, 'r:3', b, null, false).layout)).toEqual([['r:1', 'r:2'], ['r:8', 'r:9', 'r:3'], ['r:5']])
+    // Same group: it is just a reorder.
+    expect(items(M.moveKeyToNode(l, D, 'r:3', a, 'r:1', false).layout)).toEqual([['r:3', 'r:1', 'r:2'], ['r:8', 'r:9'], ['r:5']])
+    // Onto a single task: the pair becomes a named group.
+    const paired = M.moveKeyToNode(l, D, 'r:9', c, 'r:5', false, 'Pair')
+    expect(paired.becameGroup).toBe(true)
+    expect(M.dayNodes(paired.layout, D).find((n) => n.id === c)).toMatchObject({ group: true, name: 'Pair', items: ['r:9', 'r:5'] })
+    // The group it left is down to one task, so it is a single task again.
+    expect(M.dayNodes(paired.layout, D).find((n) => n.id === b)).toMatchObject({ group: false, name: null, items: ['r:8'] })
+    // A single task that moves away takes its node out of the area with it.
+    const gone = M.moveKeyToNode(l, D, 'r:5', a, null, false).layout
+    expect(M.dayAreas(gone, D)[0].nodes).toEqual([a, b])
+    expect(M.moveKeyToNode(l, D, 'r:1', 'nope', null, false).layout).toBe(l)
+  })
+  it('reorders the groups inside an area without moving them', () => {
+    let l = M.placeNode(M.emptyLayout(), D, ['r:1', 'r:2'], pos, { name: 'A' })
+    l = M.placeNode(l, D, ['r:3', 'r:4'], { x: 400, y: 50 }, { name: 'B' })
+    l = M.placeNode(l, D, ['r:5'], { x: 400, y: 300 })
+    const [a, b, c] = M.dayNodes(l, D).map((n) => n.id)
+    l = M.makeArea(l, D, [a, b, c], 'Arrow')
+    const area = M.dayAreas(l, D)[0].id
+    const next = M.reorderInArea(l, D, area, c, a, false)
+    expect(M.dayAreas(next, D)[0].nodes).toEqual([c, a, b])
+    expect(M.dayAreas(M.reorderInArea(l, D, area, a, b, true), D)[0].nodes).toEqual([b, a, c])
+    expect(M.dayNodes(next, D)).toEqual(M.dayNodes(l, D))
+  })
   it('groups nodes into a named area, one area per node', () => {
     let l = M.placeNode(M.emptyLayout(), D, ['r:1', 'r:2'], pos, { name: 'A' })
     l = M.placeNode(l, D, ['r:3', 'r:4'], { x: 400, y: 50 }, { name: 'B' })

@@ -7,6 +7,8 @@ import { useOura } from '../lib/useOura.js'
 import { setOuraPat } from '../lib/oura.js'
 import { useHabits } from '../lib/useHabits.js'
 import { useChallenges } from '../lib/useChallenges.js'
+import { MustsCard } from './MustsCard.jsx'
+import { todayISO } from '../lib/day.js'
 
 const OURA_FALLBACK = {
   readiness: '—',
@@ -69,6 +71,10 @@ export function Morning({ onOpenYesterday }) {
           <div className="morning-title">Good morning, Nate</div>
           <div className="morning-time">page 1 of 4</div>
         </div>
+
+        {/* Musts lead the landing page: they gate every project session,
+            so they must be the first thing seen, not buried on Live. */}
+        <MustsCard dateISO={todayISO()} mode="live" />
 
         {/* Oura — clickable, links to Tide */}
         <div className="morning-card clickable"
